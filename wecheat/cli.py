@@ -174,8 +174,8 @@ def cmd_image_key(args):
     print("  · 只读取内存，不注入、不暂停、不修改微信")
     print("  · 仅扫描约数秒；若未以 sudo 运行，会弹出 macOS 管理员授权框")
     if not args.yes:
-        answer = input("确认继续请输入 yes：")
-        if answer.strip().lower() != "yes":
+        answer = input("确认继续？[y/N]：")
+        if answer.strip().lower() not in ("y", "yes"):
             print("已取消")
             return 1
     from .keyscan import find_wechat_pid, pick_sample, save_key, scan, verify_key
