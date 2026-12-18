@@ -193,6 +193,7 @@ def chat_row_text(number: int, item: dict, pal: dict, row_width: int = 35) -> Te
     if unread_str:
         t.append(unread_str + " ", style="bold " + pal["accent"])
     t.append(when, style=pal["muted"])
+    t.append(NL)
     return t
 
 
