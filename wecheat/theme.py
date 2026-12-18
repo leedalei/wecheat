@@ -21,8 +21,8 @@ PRESET_LABELS = {
 }
 
 PRESET_ORDER = [
-    "tokyo-night", "flexoki-dark", "catppuccin-mocha",
     "github-light", "flexoki-light", "catppuccin-latte",
+    "tokyo-night", "flexoki-dark", "catppuccin-mocha",
 ]
 
 # 每个预设：canvas_bg / modal_bg / select_f / select_u / fg / muted / subtle / separator /
@@ -130,7 +130,7 @@ def resolve(name):
         target = MODE_ALIASES[key]
         if target:
             return target
-        return "github-light" if detect_mode() == "light" else "tokyo-night"
+        return "github-light"
     raise ValueError("未知主题：" + str(name))
 
 
@@ -179,3 +179,9 @@ def next_preset(current: str) -> str:
 def preset_label(preset: str) -> str:
     label, description = PRESET_LABELS.get(preset, (preset, ""))
     return label + "（" + description + "）"
+
+
+def palette_hex(preset: str) -> dict:
+    """返回指定预设的十六进制色卡，供 Rich 气泡与顶/底栏使用。"""
+    raw = PALETTES.get(preset) or PALETTES["github-light"]
+    return {k: (_hex(v) if isinstance(v, tuple) else v) for k, v in raw.items()}

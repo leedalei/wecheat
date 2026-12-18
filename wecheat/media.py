@@ -198,8 +198,103 @@ def image_candidates(root, chat_username, image_md5, create_time, prefer_thumb=F
     return found
 
 
-def render_halfblock_bytes(data: bytes, width=32, height=12):
-    """把图片字节渲染成固定尺寸的半块字符（每格上下两个像素），返回 rich.text.Text。"""
+# Kitty Graphics Protocol Unicode Placeholder (U+10EEEE) 官方行列变音符号表（前 48 项足够覆盖 36x16 单元格）
+KITTY_PLACEHOLDER = chr(0x10EEEE)
+KITTY_DIACRITICS = [
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
+    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+    0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+]
+
+
+def supports_kitty_graphics() -> bool:
+    """检测当前终端是否支持 Kitty Graphics Protocol（如 Rex/Ghostty/Kitty/WezTerm）。"""
+    override = os.environ.get("WECHEAT_IMAGE_MODE", "").strip().lower()
+    if override == "kitty":
+        return True
+    if override == "halfblock":
+        return False
+    prog = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    term = os.environ.get("TERM", "").strip().lower()
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return True
+    return prog in ("rex", "ghostty", "wezterm", "kitty") or ("kitty" in term) or ("ghostty" in term)
+
+
+def fit_image_cells(img_w: int, img_h: int, max_cols: int = 34, max_rows: int = 14):
+    """按终端单元格约 1:2 宽高比计算不拉伸、无黑边的显示尺寸 (cols, rows)。"""
+    if img_w <= 0 or img_h <= 0:
+        return max_cols, max_rows
+    # 在像素等价空间中（1 col ≈ 1 宽，1 row ≈ 2 高），目标纵横比 = img_w / img_h
+    ratio = img_w / float(img_h)
+    # 尝试按最大高度定宽
+    rows = max_rows
+    cols = max(4, min(max_cols, round(rows * 2.0 * ratio)))
+    # 若宽度触顶，反算高度
+    if cols >= max_cols:
+        cols = max_cols
+        rows = max(3, min(max_rows, round(cols / (2.0 * ratio))))
+    return int(cols), int(rows)
+
+
+def prepare_kitty_image(data: bytes, image_id: int, max_cols: int = 34, max_rows: int = 14):
+    """把图片转为适合终端显示的 PNG，返回 (escape_seq_str, cols, rows, orig_w, orig_h)。"""
+    import base64
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as im:
+        orig_w, orig_h = im.size
+        cols, rows = fit_image_cells(orig_w, orig_h, max_cols=max_cols, max_rows=max_rows)
+        # 限制传输分辨率在 Retina 清晰范围（约 24px/col），既清晰又秒传
+        im = im.convert("RGB")
+        im.thumbnail((cols * 24, rows * 48), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        png_bytes = buf.getvalue()
+
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    esc = chr(27)
+    chunks = []
+    step = 4096
+    for i in range(0, len(b64), step):
+        part = b64[i:i + step]
+        more = 1 if (i + step < len(b64)) else 0
+        if i == 0:
+            header = f"a=T,f=100,U=1,q=2,i={image_id},c={cols},r={rows},m={more}"
+        else:
+            header = f"m={more}"
+        chunks.append(esc + "_G" + header + ";" + part + esc + chr(92))
+    return "".join(chunks), cols, rows, orig_w, orig_h
+
+
+def build_kitty_placeholder(image_id: int, cols: int, rows: int, left_pad: int = 0):
+    """构造 Kitty Unicode Placeholder 网格（U+10EEEE + 行列变音符 + 前景色编码 image_id）。"""
+    from rich.style import Style
+    from rich.text import Text
+
+    r = (image_id >> 16) & 0xFF
+    g = (image_id >> 8) & 0xFF
+    b = image_id & 0xFF
+    style = Style(color="#%02x%02x%02x" % (r, g, b))
+    pad = " " * max(0, left_pad)
+    newline = chr(10)
+    out = Text()
+    for row in range(min(rows, len(KITTY_DIACRITICS))):
+        if pad:
+            out.append(pad)
+        r_mark = chr(KITTY_DIACRITICS[row])
+        for col in range(min(cols, len(KITTY_DIACRITICS))):
+            out.append(KITTY_PLACEHOLDER + r_mark + chr(KITTY_DIACRITICS[col]), style=style)
+        if row + 1 < rows:
+            out.append(newline)
+    return out
+
+
+def render_halfblock_bytes(data: bytes, width=34, height=14):
+    """无黑边等比半块字符渲染（作为不支持 Kitty 协议终端的兜底）。"""
     from PIL import Image
     from rich.style import Style
     from rich.text import Text
@@ -208,22 +303,21 @@ def render_halfblock_bytes(data: bytes, width=32, height=12):
     newline = chr(10)
     with Image.open(io.BytesIO(data)) as im:
         im = im.convert("RGB")
-        im.thumbnail((width, height * 2), Image.LANCZOS)
-        canvas = Image.new("RGB", (width, height * 2), (28, 28, 32))
-        canvas.paste(im, ((width - im.width) // 2, (height * 2 - im.height) // 2))
+        cols, rows = fit_image_cells(im.width, im.height, max_cols=width, max_rows=height)
+        im = im.resize((cols, rows * 2), Image.LANCZOS)
     text = Text()
-    for y in range(0, height * 2, 2):
-        for x in range(width):
-            top = canvas.getpixel((x, y))
-            bottom = canvas.getpixel((x, y + 1))
+    for y in range(0, rows * 2, 2):
+        for x in range(cols):
+            top = im.getpixel((x, y))
+            bottom = im.getpixel((x, y + 1))
             text.append(
                 upper,
                 style=Style(color="#" + "%02x%02x%02x" % top, bgcolor="#" + "%02x%02x%02x" % bottom),
             )
-        if y + 2 < height * 2:
+        if y + 2 < rows * 2:
             text.append(newline)
     return text
 
 
-def render_halfblock(path, width=32, height=12, image_aes=None, image_xor=None):
+def render_halfblock(path, width=34, height=14, image_aes=None, image_xor=None):
     return render_halfblock_bytes(decode_dat(path, image_aes=image_aes, image_xor=image_xor), width=width, height=height)
