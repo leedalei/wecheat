@@ -1,16 +1,15 @@
 """终端界面（textual）。全程只读。
 
-布局与交互：
-- 默认浅色主题（GitHub Light），按 ctrl+t 循环切换 6 套 hurt 配色
-- 顶部单行栏（左 44 列分组标签 + 右 1fr 会话标题与主题）与底部单行状态栏严格左右对齐
-- 左侧默认只展示「私聊」分组（每页 20 条）；[ / ] 或 c 切分组，p / n 或 PageUp / PageDown 翻页，1~20+Enter 跳转
-- 右侧消息按 IM 左右气泡排布（右=我、左=对方、中=系统），最新在底部，向上滚动加载更早一页
-- 图片：支持 Kitty 协议（Rex/Ghostty/Kitty/WezTerm）高清内联显示；按 Enter / o 用系统快速预览打开高清原图
-- 隐藏滚动条，保持鼠标滚轮/触控板/键盘正常滚动
+视觉规范（参考 Linear / GitHub Light / hurt）：
+- 去掉 OptionList 默认的粗 tall 边框与高饱和蓝底选中态，改为极简 1px 细线分隔 + 柔和柔雾选中态
+- 默认浅色主题（GitHub Light），按 ctrl+t 循环切换 6 套深浅配色
+- 左侧固定 40 列：默认只展示「私聊」分组（每页 20 条），[ / ] 或 c 切分组，p / n 翻页，1~20+Enter 跳转
+- 右侧消息区：右=我、左=对方、中=系统；支持 Kitty 高清真图内联显示，按 Enter / o 在 TUI 内全屏放大预览
 """
 from __future__ import annotations
 
 import atexit
+import io
 import math
 import os
 import pathlib
@@ -23,6 +22,7 @@ import unicodedata
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.screen import Screen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -33,9 +33,9 @@ from .media import (
     build_kitty_placeholder,
     decode_dat,
     detect_xor_key,
-    fit_image_cells,
     guess_extension_bytes,
     image_candidates,
+    kitty_delete_sequence,
     load_image_keys,
     prepare_kitty_image,
     render_halfblock_bytes,
@@ -46,6 +46,7 @@ from .store import Store
 NL = chr(10)
 MSG_PAGE = 100
 CHAT_PAGE_SIZE = 20
+LEFT_COL_WIDTH = 40
 IMAGE_MAX_COLS = 34
 IMAGE_MAX_ROWS = 13
 
@@ -91,6 +92,20 @@ def _fit(text: str, width: int) -> str:
     return out + " " * (width - used)
 
 
+def _truncate(text: str, max_width: int) -> str:
+    if _display_width(text) <= max_width:
+        return text
+    out = ""
+    used = 0
+    for ch in text:
+        w = _char_width(ch)
+        if used + w + 1 > max_width:
+            return out + "…"
+        out += ch
+        used += w
+    return out
+
+
 def _wrap_lines(text: str, max_width: int):
     max_width = max(16, int(max_width))
     out = []
@@ -131,13 +146,13 @@ def _indent_rich_text(rich_text: Text, left_pad: int) -> Text:
 def image_box(title: str, detail: str, height: int = 6) -> str:
     width = 34
     inner = width - 2
-    lines = [chr(0x250C) + chr(0x2500) * inner + chr(0x2510)]
-    rows = [title, detail, "按 Enter / o 查看高清原图"]
+    lines = [chr(0x256D) + chr(0x2500) * inner + chr(0x256E)]
+    rows = [title, detail, "Enter / o 全屏放大预览"]
     for row in rows:
         lines.append(chr(0x2502) + _fit(row, inner) + chr(0x2502))
     while len(lines) < height - 1:
         lines.append(chr(0x2502) + " " * inner + chr(0x2502))
-    lines.append(chr(0x2514) + chr(0x2500) * inner + chr(0x2518))
+    lines.append(chr(0x2570) + chr(0x2500) * inner + chr(0x256F))
     return NL.join(lines)
 
 
@@ -162,10 +177,23 @@ def _bubble_lines(lines, align: str, pane_width: int, is_self: bool, pal: dict) 
     return out
 
 
-def chat_prompt(number: int, item: dict) -> str:
-    unread = " [" + str(item["unread_count"]) + "]" if item["unread_count"] else ""
+def chat_row_text(number: int, item: dict, pal: dict, row_width: int = 35) -> Text:
+    """清爽单行会话项：序号(柔灰) + 会话名(主墨色) + 未读徽标 + 右对齐时间(柔灰)。"""
     when = (item["last_time_iso"] or "")[11:16]
-    return "%2d  %s%s  %s" % (number, item["display_name"], unread, when)
+    unread_str = (" " + str(item["unread_count"])) if item["unread_count"] else ""
+    right_len = len(when) + len(unread_str) + (2 if unread_str else 1)
+    name_budget = max(8, row_width - 4 - right_len)
+    name = _truncate(item["display_name"] or item["username"], name_budget)
+    gap = max(1, row_width - 4 - _display_width(name) - right_len)
+
+    t = Text()
+    t.append("%2d  " % number, style=pal["subtle"])
+    t.append(name, style=pal["fg"])
+    t.append(" " * gap)
+    if unread_str:
+        t.append(unread_str + " ", style="bold " + pal["accent"])
+    t.append(when, style=pal["muted"])
+    return t
 
 
 def message_prompt(row):
@@ -211,25 +239,233 @@ class MessageList(OptionList):
         self.app.action_open_media()
 
 
+class ImageViewerScreen(Screen):
+    """TUI 内置全屏图片预览器：占满整个终端窗口居中放大，支持 ←/→ 切图与 Esc 返回。"""
+
+    CSS = """
+    ImageViewerScreen { background: $background; }
+    #viewer-top { height: 2; background: $surface; border-bottom: solid $boost; }
+    #viewer-info { width: 1fr; height: 1; padding: 0 2; color: $foreground; }
+    #viewer-mode { width: auto; height: 1; padding: 0 2; color: $text-muted; }
+    #viewer-canvas { width: 1fr; height: 1fr; content-align: center middle; padding: 0 1; }
+    #viewer-bottom { height: 2; background: $surface; border-top: solid $boost; }
+    #viewer-hint { width: 1fr; height: 1; padding: 0 2; color: $text-muted; text-align: center; }
+    """
+
+    BINDINGS = [
+        ("escape", "close", "关闭"),
+        ("q", "close", "关闭"),
+        ("space", "close", "关闭"),
+        ("enter", "close", "关闭"),
+        ("left", "prev_image", "上一张"),
+        ("h", "prev_image", "上一张"),
+        ("p", "prev_image", "上一张"),
+        ("right", "next_image", "下一张"),
+        ("l", "next_image", "下一张"),
+        ("n", "next_image", "下一张"),
+        ("e", "external_open", "系统预览"),
+    ]
+
+    def __init__(self, image_rows: list, index: int = 0):
+        super().__init__()
+        self.image_rows = image_rows
+        self.index = max(0, min(index, len(image_rows) - 1))
+        self._active_kitty_id = None
+        self._last_decoded = None
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="viewer-top"):
+            yield Static("", id="viewer-info")
+            yield Static("", id="viewer-mode")
+        yield Static("", id="viewer-canvas")
+        with Horizontal(id="viewer-bottom"):
+            yield Static("← / → (h/l) 切换图片   ·   e 系统预览   ·   Esc / 空格 / q 返回聊天", id="viewer-hint")
+
+    def on_mount(self):
+        self.render_current()
+
+    def on_resize(self):
+        self.render_current()
+
+    def _clear_kitty(self):
+        if self._active_kitty_id is not None and self.app._can_write_kitty():
+            try:
+                self.app._write_terminal(kitty_delete_sequence(self._active_kitty_id))
+            except Exception:
+                pass
+            self._active_kitty_id = None
+
+    def _decode_row(self, row: dict):
+        md5 = row.get("image_md5", "")
+        paths = image_candidates(self.app.media_root, row.get("chat", ""), md5, row["create_time"], prefer_thumb=False)
+        last_err = "未找到本地图片文件"
+        for path in paths:
+            try:
+                plain = decode_dat(path, image_aes=self.app.image_aes, image_xor=self.app.image_xor)
+                ext = guess_extension_bytes(plain)
+                if ext != ".bin":
+                    return plain, ext, ""
+                last_err = "微信私有格式暂不支持预览"
+            except Exception as exc:
+                last_err = str(exc)[:48]
+        return None, "", last_err
+
+    def render_current(self):
+        self._clear_kitty()
+        self._last_decoded = None
+        row = self.image_rows[self.index]
+        app = self.app
+        who = "我" if row.get("is_self") else (row.get("sender_name") or row.get("sender") or "对方")
+        when = (row.get("time_iso") or "")[5:16].replace("T", " ")
+
+        avail_cols = max(24, min(260, (self.size.width or app.size.width or 120) - 4))
+        avail_rows = max(10, min(120, (self.size.height or app.size.height or 40) - 5))
+
+        plain, ext, err = self._decode_row(row)
+        use_kitty = app._can_write_kitty()
+
+        if plain is None:
+            self.query_one("#viewer-info", Static).update(
+                f"图片预览 · {self.index + 1}/{len(self.image_rows)} · {who} · {when}"
+            )
+            self.query_one("#viewer-mode", Static).update("无法解码")
+            self.query_one("#viewer-canvas", Static).update(image_box("无法预览 #" + str(row["local_id"]), err))
+            return
+
+        self._last_decoded = (plain, ext, row.get("image_md5", ""), row["local_id"])
+
+        if use_kitty:
+            img_id = app._kitty_next_id
+            app._kitty_next_id += 1
+            seq, cols, rows, ow, oh = prepare_kitty_image(
+                plain, img_id, max_cols=avail_cols, max_rows=avail_rows, px_per_col=28
+            )
+            app._write_terminal(seq)
+            self._active_kitty_id = img_id
+            self.query_one("#viewer-info", Static).update(
+                f"图片预览 · {self.index + 1}/{len(self.image_rows)} · {who} · {when} · {ow}×{oh} {ext.lstrip('.').upper()}"
+            )
+            self.query_one("#viewer-mode", Static).update(f"Kitty 高清 · {cols}×{rows}")
+            self.query_one("#viewer-canvas", Static).update(build_kitty_placeholder(img_id, cols, rows, left_pad=0))
+            return
+
+        from PIL import Image
+        with Image.open(io.BytesIO(plain)) as im:
+            ow, oh = im.size
+        hb = render_halfblock_bytes(plain, width=avail_cols, height=avail_rows)
+        lines = str(hb).splitlines()
+        cols = len(lines[0]) if lines else 0
+        rows = len(lines)
+        self.query_one("#viewer-info", Static).update(
+            f"图片预览 · {self.index + 1}/{len(self.image_rows)} · {who} · {when} · {ow}×{oh} {ext.lstrip('.').upper()}"
+        )
+        self.query_one("#viewer-mode", Static).update(f"全屏预览 · {cols}×{rows}")
+        self.query_one("#viewer-canvas", Static).update(hb)
+
+    def action_prev_image(self):
+        if self.index > 0:
+            self.index -= 1
+            self.render_current()
+
+    def action_next_image(self):
+        if self.index + 1 < len(self.image_rows):
+            self.index += 1
+            self.render_current()
+
+    def action_external_open(self):
+        if not self._last_decoded:
+            return
+        plain, ext, md5, lid = self._last_decoded
+        dest = _get_preview_dir() / (str(lid) + "_" + md5[:12] + ext)
+        dest.write_bytes(plain)
+        os.chmod(str(dest), 0o600)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.app.notify("已在系统预览打开：" + dest.name)
+
+    def action_close(self):
+        self._clear_kitty()
+        self.app.pop_screen()
+
+
 class WecheatApp(App):
     TITLE = "wecheat"
 
     CSS = """
-    Screen { background: $background; scrollbar-size: 0 0; }
-    #topbar { height: 2; background: $surface; border-bottom: solid $panel; }
-    #tabs { width: 44; height: 1; border-right: solid $panel; padding: 0 1; }
-    #title { width: 1fr; height: 1; padding: 0 2; }
+    Screen { background: $background; color: $foreground; scrollbar-size: 0 0; }
+
+    /* 彻底移除 OptionList 默认粗 tall 边框与刺眼亮蓝选中块（改用 Linear/GitHub 极简柔雾态） */
+    OptionList {
+        border: none;
+        background: $background;
+        color: $foreground;
+        padding: 0;
+        scrollbar-size: 0 0;
+    }
+    OptionList:focus {
+        border: none;
+    }
+    OptionList > .option-list--option {
+        padding: 0 1;
+    }
+    OptionList > .option-list--option-hover {
+        background: $panel;
+        color: $foreground;
+    }
+    OptionList > .option-list--option-highlighted {
+        background: $boost;
+        color: $foreground;
+    }
+    OptionList:focus > .option-list--option-highlighted {
+        background: $boost;
+        color: $foreground;
+    }
+
+    /* 消息区选中项用极淡底色，绝不盖住图片与气泡 */
+    #messages > .option-list--option-highlighted {
+        background: $panel;
+        color: $foreground;
+    }
+    #messages:focus > .option-list--option-highlighted {
+        background: $panel;
+        color: $foreground;
+    }
+
+    /* 搜索框极简边框 */
+    #search {
+        display: none;
+        height: 3;
+        margin: 0 2;
+        border: solid $boost;
+        background: $surface;
+        color: $foreground;
+    }
+    #search:focus {
+        border: solid $accent;
+    }
+    #search.show {
+        display: block;
+    }
+
+    /* 顶栏：左 40 列分组 + 右 1fr 标题，1px 细线贯通 */
+    #topbar { height: 2; background: $surface; border-bottom: solid $boost; }
+    #tabs { width: 40; height: 1; border-right: solid $boost; padding: 0 1; }
+    #title { width: 1fr; height: 1; padding: 0 2; color: $foreground; }
     #theme-tag { width: auto; height: 1; padding: 0 2; color: $text-muted; }
-    #search { display: none; height: 3; margin: 0 1; }
-    #search.show { display: block; }
+
+    /* 主体 */
     #body { height: 1fr; }
-    #left { width: 44; min-width: 36; border-right: solid $panel; scrollbar-size: 0 0; }
-    #chats { height: 1fr; padding: 1 1; scrollbar-size: 0 0; }
+    #left { width: 40; border-right: solid $boost; background: $background; scrollbar-size: 0 0; }
+    #chats { height: 1fr; padding: 1 1; }
     #pager { height: 1; padding: 0 2; background: $surface; color: $text-muted; }
-    #right { width: 1fr; scrollbar-size: 0 0; }
-    #messages { height: 1fr; padding: 0 2; scrollbar-size: 0 0; }
-    #bottombar { height: 2; background: $surface; border-top: solid $panel; }
-    #status-left { width: 44; height: 1; border-right: solid $panel; padding: 0 2; color: $text-muted; }
+    #right { width: 1fr; background: $background; scrollbar-size: 0 0; }
+    #messages { height: 1fr; padding: 0 2; }
+
+    /* 底栏：与顶栏和左列严格同宽对齐 */
+    #bottombar { height: 2; background: $surface; border-top: solid $boost; }
+    #status-left { width: 40; height: 1; border-right: solid $boost; padding: 0 2; color: $text-muted; }
     #status-right { width: 1fr; height: 1; padding: 0 2; color: $text-muted; text-align: right; }
     """
 
@@ -240,7 +476,7 @@ class WecheatApp(App):
         ("c", "next_tab", "切分组"),
         ("p", "prev_chat_page", "上页"),
         ("n", "next_chat_page", "下页"),
-        ("o", "open_media", "看原图"),
+        ("o", "open_media", "全屏看图"),
         ("slash", "open_search", "搜索"),
         ("r", "refresh", "刷新"),
         ("ctrl+t", "cycle_theme", "主题"),
@@ -255,7 +491,7 @@ class WecheatApp(App):
         if self.image_xor is None:
             self.image_xor = detect_xor_key(self.store.root)
         self._img_cache = {}
-        self._kitty_sent = {}  # key -> (image_id, cols, rows, orig_w, orig_h)
+        self._kitty_sent = {}
         self._kitty_next_id = 100
         self._last_pane_width = 0
         self.preset = themes.resolve(theme_name)
@@ -283,7 +519,7 @@ class WecheatApp(App):
                 yield MessageList(id="messages", markup=False)
         with Horizontal(id="bottombar"):
             yield Static("", id="status-left")
-            yield Static("[ ]切分组  p/n翻页  Tab切焦点  /搜索  o看原图  ctrl+t主题  q退出", id="status-right")
+            yield Static("[ ] 切分组  ·  p/n 翻页  ·  Tab 焦点  ·  / 搜索  ·  Enter/o 全屏图  ·  ctrl+t 主题  ·  q 退出", id="status-right")
 
     def on_mount(self):
         self.theme = self.preset
@@ -314,7 +550,7 @@ class WecheatApp(App):
                 return max(48, w - 2)
         except Exception:
             pass
-        return max(48, (self.size.width or 120) - 50)
+        return max(48, (self.size.width or 120) - LEFT_COL_WIDTH - 6)
 
     def on_resize(self):
         if self.current and self.msg_rows:
@@ -364,6 +600,7 @@ class WecheatApp(App):
 
     def render_chat_page(self):
         self.render_tabs()
+        pal = self._palette()
         rows = self._current_list()
         total_pages = self._total_pages()
         self.chat_page = max(0, min(self.chat_page, total_pages - 1))
@@ -373,8 +610,9 @@ class WecheatApp(App):
 
         view = self.query_one("#chats", ChatList)
         view.clear_options()
+        row_w = LEFT_COL_WIDTH - 5
         for idx, item in enumerate(slice_rows, start=1):
-            view.add_option(Option(chat_prompt(idx, item), id="chat:" + item["username"]))
+            view.add_option(Option(chat_row_text(idx, item, pal, row_width=row_w), id="chat:" + item["username"]))
         if slice_rows:
             view.highlighted = 0
 
@@ -458,7 +696,6 @@ class WecheatApp(App):
         if cache_key in self._img_cache:
             return self._img_cache[cache_key]
 
-        # 高清终端优先用原图，半块模式用缩略图更快
         paths = image_candidates(self.media_root, chat, md5, row["create_time"], prefer_thumb=not use_kitty)
         plain = None
         reason = "未找到本地图片文件"
@@ -486,7 +723,7 @@ class WecheatApp(App):
                 img_id, cols, rows, ow, oh = self._kitty_sent[kkey]
                 img_pad = max(0, pane_width - cols - 1) if is_self else 1
                 out.append_text(build_kitty_placeholder(img_id, cols, rows, left_pad=img_pad))
-                cap = "%dx%d · 按 o / Enter 看原图" % (ow, oh)
+                cap = "%dx%d · Enter / o 全屏放大" % (ow, oh)
                 cpad = max(0, pane_width - _display_width(cap) - 1) if is_self else 1
                 out.append(NL + " " * cpad + cap + NL, style=pal["muted"])
                 self._cache_put(cache_key, out)
@@ -500,7 +737,7 @@ class WecheatApp(App):
                 first_w = len(str(hb).split(NL, 1)[0])
                 img_pad = max(0, pane_width - first_w - 1) if is_self else 1
                 out.append_text(_indent_rich_text(hb, img_pad))
-                cap = "按 o / Enter 系统预览高清原图"
+                cap = "Enter / o 全屏放大预览"
                 cpad = max(0, pane_width - _display_width(cap) - 1) if is_self else 1
                 out.append(NL + " " * cpad + cap + NL, style=pal["muted"])
                 self._cache_put(cache_key, out)
@@ -545,39 +782,23 @@ class WecheatApp(App):
         view.highlighted = target
 
     def action_open_media(self):
-        """用系统快速预览打开当前选中（或最近一条）高清原图。"""
+        """在 TUI 内全屏放大预览当前选中（或最近一条）图片。"""
         if not self.msg_rows:
+            return
+        img_rows = [r for r in self.msg_rows if r["type"] == 3]
+        if not img_rows:
+            self.notify("当前会话已载入消息中没有图片", severity="information")
             return
         view = self.query_one("#messages", MessageList)
         idx = view.highlighted if view.highlighted is not None else len(self.msg_rows) - 1
-        row = self.msg_rows[idx] if 0 <= idx < len(self.msg_rows) else None
-        if not row or row["type"] != 3:
-            # 若当前不是图片，找该会话最近一张图片
-            imgs = [r for r in reversed(self.msg_rows) if r["type"] == 3]
-            if not imgs:
-                self.notify("当前会话没有可打开的图片", severity="information")
-                return
-            row = imgs[0]
-        md5 = row.get("image_md5", "")
-        paths = image_candidates(self.media_root, row.get("chat", ""), md5, row["create_time"], prefer_thumb=False)
-        for path in paths:
-            try:
-                plain = decode_dat(path, image_aes=self.image_aes, image_xor=self.image_xor)
-                ext = guess_extension_bytes(plain)
-                if ext == ".bin":
-                    continue
-                dest = _get_preview_dir() / (str(row["local_id"]) + "_" + md5[:12] + ext)
-                dest.write_bytes(plain)
-                os.chmod(str(dest), 0o600)
-                if sys.platform == "darwin":
-                    subprocess.Popen(["open", str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    subprocess.Popen(["xdg-open", str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.notify("已打开原图：" + dest.name)
-                return
-            except Exception:
-                continue
-        self.notify("无法解码这张图片（请确认已运行 sudo wecheat image-key）", severity="warning")
+        cur = self.msg_rows[idx] if 0 <= idx < len(self.msg_rows) else None
+        target_index = len(img_rows) - 1
+        if cur and cur["type"] == 3:
+            for i, r in enumerate(img_rows):
+                if r["local_id"] == cur["local_id"]:
+                    target_index = i
+                    break
+        self.push_screen(ImageViewerScreen(img_rows, index=target_index))
 
     def has_older(self) -> bool:
         return self.current is not None and self.oldest_seq is not None
@@ -655,7 +876,7 @@ class WecheatApp(App):
         self.preset = themes.next_preset(self.preset)
         self.theme = self.preset
         self._img_cache.clear()
-        self.render_tabs()
+        self.render_chat_page()
         self.update_theme_tag()
         if self.current and self.msg_rows:
             view = self.query_one("#messages", MessageList)
