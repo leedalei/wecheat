@@ -5,11 +5,11 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 
 # wecheat
 
-本机微信聊天记录的只读查询工具。所有命令都支持 `--json`，输出结构化 JSON 便于程序处理。
+本机微信聊天记录的只读查询工具。所有命令都支持 `--json`，输出结构化 JSON。
 
 ## 入口
 
-`/Users/leelei/Documents/wecheat/.venv/bin/wecheat`
+`<仓库路径>/.venv/bin/wecheat`
 
 ## 常用命令
 
@@ -22,6 +22,7 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 - 群聊：`wecheat list groups`
 - 标签：`wecheat list labels`
 - 只读校验：`wecheat doctor`
+- 版本与更新：`wecheat version --check` / `wecheat update`
 
 时间参数 `--since` / `--until` 支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM` 或时间戳。
 
@@ -35,5 +36,5 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 ## 建议流程
 
 1. 先 `wecheat doctor` 确认可用
-2. 用 `wecheat list` 找到目标会话（能用 username 就用 username 精确匹配）
+2. 用 `wecheat list` 找到目标会话（能用 username 就用 username）
 3. 再用 `messages` / `search` 取内容；需要结构化输出时加 `--json`

@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
+import shutil
+import subprocess
 import sys
 
 from . import __version__
@@ -35,6 +38,134 @@ def _out(args, data, render):
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         render(data)
+
+
+DEFAULT_REPO = "leedalei/wecheat"
+REPO_ENV = "WECHEAT_REPO"
+THEME_ENV = "WECHEAT_THEME"
+
+
+def _parse_version(text):
+    parts = []
+    for chunk in str(text).strip().lstrip("vV").split("."):
+        digits = ""
+        for ch in chunk:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _fetch_latest(repo, timeout=4.0):
+    """优先用 gh（私有仓库需要鉴权），失败再退回公开 API。"""
+    gh = shutil.which("gh")
+    if gh:
+        try:
+            proc = subprocess.run(
+                [gh, "api", "repos/" + repo + "/releases/latest", "--jq", "[.tag_name, .html_url] | @tsv"],
+                capture_output=True, text=True, timeout=timeout + 8,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parts = proc.stdout.strip().split(chr(9))
+                if len(parts) >= 2:
+                    return parts[0], parts[1]
+            stderr = proc.stderr or ""
+            if "404" in stderr or "Not Found" in stderr:
+                return "", ""
+        except Exception:
+            pass
+    import urllib.error
+    import urllib.request
+
+    url = "https://api.github.com/repos/" + repo + "/releases/latest"
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json", "User-Agent": "wecheat"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "", ""
+        raise
+    return data.get("tag_name") or "", data.get("html_url") or ""
+
+
+def cmd_version(args):
+    repo = os.environ.get(REPO_ENV, DEFAULT_REPO)
+    data = {"version": __version__, "repo": repo}
+    if args.check:
+        try:
+            tag, url = _fetch_latest(repo)
+            data["latest"] = tag
+            data["release_url"] = url
+            data["update_available"] = bool(tag) and _parse_version(tag) > _parse_version(__version__)
+        except Exception as exc:
+            data["check_error"] = str(exc)[:200]
+
+    def render(d):
+        print("wecheat " + d["version"])
+        if "latest" in d:
+            if d["latest"]:
+                print("最新版本：" + str(d["latest"]))
+                print("有更新：" + ("是" if d.get("update_available") else "否"))
+                if d.get("release_url"):
+                    print("发布页：" + d["release_url"])
+            else:
+                print("暂无发布版本")
+        if "check_error" in d:
+            print("检查更新失败：" + d["check_error"])
+
+    _out(args, data, render)
+    return 0
+
+
+def cmd_update(args):
+    repo = os.environ.get(REPO_ENV, DEFAULT_REPO)
+    try:
+        tag, url = _fetch_latest(repo)
+    except Exception as exc:
+        print("检查更新失败：" + str(exc)[:200], file=sys.stderr)
+        return 2
+    if not tag:
+        data = {"current": __version__, "latest": "", "update_available": False}
+
+        def render_none(d):
+            print("暂无发布版本（当前 " + d["current"] + "）")
+
+        _out(args, data, render_none)
+        return 0
+    if _parse_version(tag) <= _parse_version(__version__):
+        data = {"current": __version__, "latest": tag, "update_available": False}
+
+        def render_same(d):
+            print("已是最新版本：" + d["current"])
+
+        _out(args, data, render_same)
+        return 0
+    command = [sys.executable, "-m", "pip", "install", "--upgrade", "git+https://github.com/" + repo + ".git"]
+    data = {
+        "current": __version__,
+        "latest": tag,
+        "update_available": True,
+        "release_url": url,
+        "command": " ".join(command),
+    }
+
+    def render(d):
+        print("发现新版本 " + d["latest"] + "（当前 " + d["current"] + "）")
+        print("发布页：" + d["release_url"])
+        print("升级命令：" + d["command"])
+
+    _out(args, data, render)
+    if args.apply:
+        print("开始升级…")
+        subprocess.call(command)
+    return 0
 
 
 def cmd_doctor(args):
@@ -131,7 +262,8 @@ def cmd_labels(args):
 
 def cmd_tui(args):
     from .tui import run
-    run()
+    chosen = getattr(args, "theme", None) or os.environ.get(THEME_ENV) or "auto"
+    run(chosen)
 
 
 def cmd_list(args):
@@ -191,7 +323,16 @@ def build_parser():
     p.set_defaults(func=cmd_labels)
 
     p = sub.add_parser("tui", help="启动终端界面")
+    p.add_argument("--theme", help="auto/light/dark 或预设名；默认读 " + THEME_ENV)
     p.set_defaults(func=cmd_tui)
+
+    p = sub.add_parser("version", help="显示版本，可加 --check 检查更新")
+    p.add_argument("--check", action="store_true")
+    p.set_defaults(func=cmd_version)
+
+    p = sub.add_parser("update", help="检查新版本并给出升级方式")
+    p.add_argument("--apply", action="store_true", help="直接执行升级命令")
+    p.set_defaults(func=cmd_update)
 
     p = sub.add_parser("list", help="列出会话/联系人/群/标签（默认 chats）")
     p.add_argument("what", nargs="?", default="chats", choices=["chats", "contacts", "groups", "labels"])
@@ -205,7 +346,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        args.func(args)
+        result = args.func(args)
+        return result if isinstance(result, int) else 0
     except ConfigError as exc:
         print("配置错误：" + str(exc), file=sys.stderr)
         return 2

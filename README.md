@@ -1,73 +1,88 @@
 # wecheat
 
-只读微信聊天记录工具：CLI + TUI，并提供 Skill 供 Agent 直接调用。
-复用 WeFlow 已经取得的数据库密钥，**不获取密钥、不写入任何数据**。
+只读查询本机微信聊天记录的命令行工具，自带 TUI，并提供 Skill 让 AI Agent 直接调用。
+
+**严格只读**：不发送消息、不修改数据库、不获取密钥。所有数据库连接都是 `mode=ro` + `PRAGMA query_only`。
 
 ## 特性
 
-- 严格只读：连接用 SQLite URI `mode=ro`，并加 `PRAGMA query_only = ON`
-- 两种入口：命令行、终端界面（TUI）；Agent 通过 Skill 调用 CLI
-- 密钥复用：读取 WeFlow 设置页「查看与复制密钥」里的 64 位十六进制主口令
-- 每库独立派生：PBKDF2-HMAC-SHA512（256000 次，32 字节），salt 取库文件前 16 字节
-- 自动定位账号目录与消息表（表名规则：`Msg_` + md5(username)）
+- 复用 WeFlow 已取得的数据库密钥（64 位十六进制主口令），按库做 PBKDF2-HMAC-SHA512 派生
+- 三种用法：命令行、TUI、Agent Skill（不需要 MCP）
+- 6 套深浅主题（Tokyo Night / Flexoki / Catppuccin / GitHub Light），按终端背景自动适配，可手动切换
+- 所有命令支持 `--json`，方便程序与 Agent 处理
+- 内置版本检查与升级提示
 
-## 安装
+## 快速开始
 
 ```bash
 cd ~/Documents/wecheat
 /usr/bin/python3 -m venv .venv
 .venv/bin/pip install -e .
+printf '%s' '<你的64位十六进制密钥>' > ~/.config/wecheat/key
+chmod 600 ~/.config/wecheat/key
+.venv/bin/wecheat doctor
+.venv/bin/wecheat list
 ```
 
-注意：不要用 PATH 里那个 Rosetta 的 python3（3.7），用 `/usr/bin/python3`（arm64）。
+## 文档
 
-## 密钥与数据目录
+- 下载与安装指南：[docs/INSTALL.md](docs/INSTALL.md)
+- Agent 介入指南：[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)
 
-- 密钥默认读 `~/.config/wecheat/key`（权限 0600，64 位十六进制）
-- 可改用环境变量 `WECHEAT_KEY` 或 `WECHEAT_KEY_FILE`
-- 数据库目录默认自动选择最近活跃账号；可用 `WECHEAT_DB_ROOT` 指定
-
-## 命令行
+## 命令速查
 
 ```bash
-.venv/bin/wecheat doctor                        # 校验密钥与只读可用性
-.venv/bin/wecheat list                          # 最近会话（= list chats）
-.venv/bin/wecheat list chats -q 关键字          # 过滤会话
-.venv/bin/wecheat list contacts -q 关键字       # 联系人
-.venv/bin/wecheat list groups                   # 群聊与成员数
-.venv/bin/wecheat list labels                   # 微信标签
-.venv/bin/wecheat messages "某人或群名" -n 50   # 某个会话的消息
-.venv/bin/wecheat search "关键词" -n 50         # 全库搜索
-.venv/bin/wecheat search "关键词" -c "某群"     # 限定会话搜索
+wecheat doctor                        # 只读校验（密钥、库、统计）
+wecheat list                          # 最近会话
+wecheat list chats -q 关键字          # 过滤会话
+wecheat list contacts -q 关键字       # 联系人
+wecheat list groups                   # 群聊与成员数
+wecheat list labels                   # 微信标签
+wecheat messages "会话名" -n 50       # 某个会话的消息
+wecheat search "关键词" -n 50         # 全库搜索
+wecheat search "关键词" -c "会话名"   # 限定会话搜索
+wecheat tui                           # 终端界面
+wecheat version --check               # 版本与更新检查
+wecheat update                        # 给出升级方式（--apply 直接升级）
 ```
 
-所有子命令都支持 `--json`，输出结构化 JSON。
 时间参数 `--since` / `--until` 支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM` 或时间戳。
-旧的 `chats` / `contacts` / `groups` / `labels` 子命令仍然可用。
 
-## 终端界面
+## 主题
+
+TUI 默认按终端背景自动选择：终端上报浅色背景（`COLORFGBG` 的 bg 为 7 或 15）用 GitHub Light，否则用 Tokyo Night。
 
 ```bash
-.venv/bin/wecheat tui
+wecheat tui --theme tokyo-night
+WECHEAT_THEME=catppuccin-mocha wecheat tui
 ```
 
-快捷键：`q` 退出，`r` 刷新，`/` 聚焦过滤框；光标移动即加载该会话消息。
+TUI 内按 `ctrl+t` 循环切换主题。可选预设：`tokyo-night`、`flexoki-dark`、`catppuccin-mocha`、`github-light`、`flexoki-light`、`catppuccin-latte`，以及 `auto` / `light` / `dark`。
 
-## 给 Agent 用（Skill）
+## 版本与更新
 
-仓库自带 Skill：`skills/wecheat/SKILL.md`，已软链到：
+```bash
+wecheat version            # 当前版本
+wecheat version --check    # 对比 GitHub Release（私有仓库会自动用 gh 鉴权）
+wecheat update             # 有新版本时给出升级命令
+wecheat update --apply     # 直接升级
+```
 
-- `~/.minimax/skills/wecheat`
-- `~/.codex/skills/wecheat`
+## 发布
 
-Agent 直接执行 CLI（建议加 `--json`）即可，不需要 MCP。
+推送 `v*` 标签后，GitHub Actions 自动跑自测、构建 sdist/wheel 并发布 Release。本地发版用：
 
-## 只读保证与已知限制
+```bash
+scripts/release.sh 0.2.0          # 改版本号 + 提交 + 打标签
+scripts/release.sh 0.2.0 --push   # 同上并推送
+```
 
-- 不发送消息、不修改数据库、不获取密钥；所有连接为只读
+## 限制与隐私
+
 - 只覆盖已同步到本机且可读的数据，不含离线期间未同步的手机消息
-- 压缩存储的消息（WCDB_CT_message_content = 4）会尝试 zstd 解码，但全文搜索不覆盖压缩内容
-- 媒体文件只涉及路径，不解密 `.dat`
+- 压缩存储的消息会尝试 zstd 解码，但全文搜索不覆盖压缩内容
+- 媒体只给本地路径，不解密 `.dat`
+- 聊天内容只在你本机处理；密钥文件请保持 0600，不要提交到仓库
 
 ## 目录结构
 
@@ -77,8 +92,11 @@ wecheat/
   keys.py     主口令 -> 每库原始密钥
   db.py       只读连接
   store.py    查询层（会话/联系人/消息/搜索/统计）
+  theme.py    TUI 主题（6 套预设 + 自动判定）
   cli.py      命令行
   tui.py      终端界面
 skills/wecheat/SKILL.md   Agent 调用说明
+docs/                     安装与 Agent 指南
+scripts/release.sh        发版脚本
 tests/                    自测脚本
 ```

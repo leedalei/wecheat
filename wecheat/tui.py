@@ -1,10 +1,11 @@
-"""终端界面（textual）。全程只读。"""
+"""终端界面（textual）。全程只读。支持深浅主题自适配与手动切换。"""
 from __future__ import annotations
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
 
+from . import theme as themes
 from .config import ConfigError, find_db_root, load_passphrase
 from .store import Store
 
@@ -22,6 +23,7 @@ class WecheatApp(App):
     SUB_TITLE = "只读微信聊天记录"
 
     CSS = """
+    Screen { background: $background; }
     #filter { height: 3; }
     #body { height: 1fr; }
     #left { width: 38%; height: 100%; border-right: solid $panel; }
@@ -32,12 +34,15 @@ class WecheatApp(App):
         ("q", "quit", "退出"),
         ("r", "refresh", "刷新"),
         ("slash", "focus_filter", "过滤"),
+        ("ctrl+t", "cycle_theme", "主题"),
     ]
 
-    def __init__(self):
+    def __init__(self, theme_name="auto"):
         super().__init__()
+        themes.register_all(self)
         self.store = Store(find_db_root(), load_passphrase())
         self.current = None
+        self.preset = themes.resolve(theme_name)
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -48,7 +53,9 @@ class WecheatApp(App):
         yield Footer()
 
     def on_mount(self):
+        self.theme = self.preset
         self.load_chats("")
+        self.notify("主题：" + themes.preset_label(self.preset), title="wecheat")
 
     def load_chats(self, query):
         view = self.query_one("#left", ListView)
@@ -93,9 +100,14 @@ class WecheatApp(App):
     def action_focus_filter(self):
         self.query_one("#filter", Input).focus()
 
+    def action_cycle_theme(self):
+        self.preset = themes.next_preset(self.preset)
+        self.theme = self.preset
+        self.notify("主题：" + themes.preset_label(self.preset), title="wecheat")
 
-def run():
+
+def run(theme_name="auto"):
     try:
-        WecheatApp().run()
+        WecheatApp(theme_name).run()
     except ConfigError as exc:
         print("配置错误：" + str(exc))
