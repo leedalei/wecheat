@@ -168,6 +168,7 @@ class Store:
         sender_username = self.name2id().get(sender_id, "")
         item = {
             "local_id": row["local_id"],
+            "sort_seq": row["sort_seq"],
             "server_id": row["server_id"],
             "type": row["local_type"],
             "type_name": MSG_TYPE_NAMES.get(row["local_type"], "类型" + str(row["local_type"])),
@@ -202,6 +203,35 @@ class Store:
         params.append(int(limit))
         rows = self._open(path).execute(sql, params).fetchall()
         return [self._row(r, username) for r in rows]
+
+    def chat_category(self, username: str) -> str:
+        """会话分类：private / group / official / openim / system。"""
+        if username.endswith("@chatroom"):
+            return "group"
+        if username.startswith("@placeholder_"):
+            return "system"
+        if username.endswith("@openim"):
+            return "openim"
+        info = self.contacts().get(username) or {}
+        verify = info.get("verify_flag") or 0
+        if username.startswith("gh_") or verify:
+            return "official"
+        return "private"
+
+    def messages_before(self, username, before_sort_seq, limit=100):
+        """取 sort_seq 更早的一页消息，按时间正序返回（用于向上加载）。"""
+        table = msg_table_name(username)
+        path = self.msg_tables().get(table)
+        if not path:
+            return []
+        sql = (
+            "select " + MSG_COLUMNS + " from " + _quote(table)
+            + " where sort_seq < ? order by sort_seq desc limit ?"
+        )
+        rows = self._open(path).execute(sql, [int(before_sort_seq), int(limit)]).fetchall()
+        items = [self._row(r, username) for r in rows]
+        items.reverse()
+        return items
 
     def search(self, keyword, chat=None, limit=50, since=None, until=None):
         backslash = chr(92)

@@ -59,6 +59,19 @@ WECHEAT_THEME=catppuccin-mocha wecheat tui
 
 TUI 内按 `ctrl+t` 循环切换主题。可选预设：`tokyo-night`、`flexoki-dark`、`catppuccin-mocha`、`github-light`、`flexoki-light`、`catppuccin-latte`，以及 `auto` / `light` / `dark`。
 
+## 终端界面
+
+```bash
+wecheat tui
+```
+
+- 左侧会话按类型分组：私聊 / 群聊 / 公众号 / 企业微信 / 系统（虚拟滚动）
+- 右侧消息按 IM 习惯排列：最新在底部，向上滚动加载更早的一页
+- 数字键 + Enter 序号跳转；PageUp / PageDown 翻页
+- `/` 弹出搜索框，Esc 关闭
+- 图片消息显示固定尺寸占位框
+- `q` 退出，`r` 刷新，`ctrl+t` 切换主题
+
 ## 版本与更新
 
 ```bash
