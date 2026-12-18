@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import html
 import pathlib
 import re
+import xml.etree.ElementTree as ET
 
 from .db import connect_readonly
 
@@ -13,12 +15,18 @@ MSG_TYPE_NAMES = {
     48: "位置", 49: "应用消息", 50: "语音通话", 66: "企业微信", 10000: "系统", 10002: "系统",
 }
 
+APP_SUBTYPE_NAMES = {
+    5: "链接", 6: "文件", 19: "聊天记录", 33: "小程序", 36: "小程序",
+    51: "视频号", 57: "引用", 2000: "转账", 2001: "红包",
+}
+
 MSG_COLUMNS = (
     "local_id, server_id, local_type, sort_seq, real_sender_id, create_time,"
     " status, message_content, compress_content, WCDB_CT_message_content, packed_info_data"
 )
 
 NUL = chr(0)
+NL = chr(10)
 
 
 def msg_table_name(username: str) -> str:
@@ -36,6 +44,97 @@ def _iso(ts):
         return ""
 
 
+def unpack_local_type(local_type: int):
+    """WeChat 4.x 可能把子类型打包在高 32 位：(sub_type << 32) | base_type。"""
+    val = int(local_type or 0)
+    return val & 0xFFFFFFFF, (val >> 32) & 0xFFFFFFFF
+
+
+def _xml_text(elem, path: str) -> str:
+    if elem is None:
+        return ""
+    node = elem.find(path)
+    return (node.text or "").strip() if node is not None else ""
+
+
+def _strip_tags(text: str) -> str:
+    clean = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(clean).strip()
+
+
+def format_message_content(base_type: int, sub_type: int, text: str) -> str:
+    """将常见 XML/系统消息清洗为简洁可读文本，避免界面倾倒原始 XML。"""
+    raw = (text or "").strip()
+    if base_type == 1:
+        return raw
+    if base_type == 3:
+        return "[图片]"
+    if base_type == 47:
+        return "[表情]"
+    if base_type == 34:
+        m = re.search(r'voicelength="(d+)"', raw)
+        if m:
+            sec = max(1, round(int(m.group(1)) / 1000.0))
+            return "[语音 " + str(sec) + "s]"
+        return "[语音]"
+    if base_type == 43:
+        m = re.search(r'playlength="(d+)"', raw)
+        if m:
+            return "[视频 " + m.group(1) + "s]"
+        return "[视频]"
+    if base_type == 42:
+        m = re.search(r'nickname="([^"]+)"', raw)
+        return ("[名片] " + html.unescape(m.group(1))) if m else "[名片]"
+    if base_type == 48:
+        m = re.search(r'poiname="([^"]+)"', raw) or re.search(r'label="([^"]+)"', raw)
+        return ("[位置] " + html.unescape(m.group(1))) if m else "[位置]"
+    if base_type in (10000, 10002):
+        m = re.search(r"<replacemsg><![CDATA[(.*?)]]></replacemsg>", raw, re.S)
+        if m:
+            return m.group(1).strip()
+        cleaned = _strip_tags(raw)
+        return cleaned[:160] if cleaned else "[系统消息]"
+    if base_type == 49 and raw.startswith("<"):
+        try:
+            root = ET.fromstring(raw)
+            appmsg = root.find("appmsg")
+            if appmsg is not None:
+                atype_str = _xml_text(appmsg, "type")
+                atype = int(atype_str) if atype_str.isdigit() else sub_type
+                title = _xml_text(appmsg, "title")
+                des = _xml_text(appmsg, "des")
+                if atype == 57:
+                    ref = appmsg.find("refermsg")
+                    rname = _xml_text(ref, "displayname")
+                    rbody = _xml_text(ref, "content")
+                    if rbody.startswith("<"):
+                        rbody = _strip_tags(rbody) or "[媒体消息]"
+                    rbody = rbody.replace(NL, " ")
+                    if len(rbody) > 40:
+                        rbody = rbody[:40] + "…"
+                    quote = "「" + ((rname + ": ") if rname else "") + rbody + "」"
+                    return (quote + NL + title) if title else quote
+                if atype == 2000:
+                    fee = _xml_text(appmsg, "wcpayinfo/feedesc")
+                    return "[转账] " + (fee or title or "")
+                if atype == 2001:
+                    st = _xml_text(appmsg, "wcpayinfo/sendertitle")
+                    return "[红包] " + (st or title or "")
+                label = APP_SUBTYPE_NAMES.get(atype, "应用")
+                if title and des and des != title:
+                    short_des = des.replace(NL, " ")
+                    if len(short_des) > 60:
+                        short_des = short_des[:60] + "…"
+                    return "[" + label + "] " + title + NL + short_des
+                if title:
+                    return "[" + label + "] " + title
+        except Exception:
+            pass
+        cleaned = _strip_tags(raw)
+        return ("[应用消息] " + cleaned[:120]) if cleaned else "[应用消息]"
+    return raw
+
+
 class ChatNotFound(RuntimeError):
     pass
 
@@ -47,8 +146,10 @@ class Store:
         self._conns = {}
         self._msg_tables = None
         self._name2id = None
+        self._db_name2ids = {}
         self._contacts = None
         self._owner = None
+        self._self_username = None
 
     def _open(self, path):
         key = str(path)
@@ -63,6 +164,17 @@ class Store:
     @property
     def contact_db(self):
         return self._open(self.root / "contact" / "contact.db")
+
+    @property
+    def self_username(self) -> str:
+        if self._self_username is None:
+            folder = self.root.parent.name
+            cand = re.sub(r"_[0-9a-fA-F]{4}$", "", folder)
+            if cand and (cand in self.contacts() or cand.startswith("wxid_")):
+                self._self_username = cand
+            else:
+                self._self_username = folder
+        return self._self_username
 
     def message_dbs(self):
         return sorted((self.root / "message").glob("message_*.db"))
@@ -87,11 +199,23 @@ class Store:
             }
         return self._name2id
 
+    def db_name2id(self, db_path):
+        """每个 message_N.db 都有各自独立的 Name2Id 映射表，不能混用 session.db 的 rowid。"""
+        key = str(db_path)
+        if key not in self._db_name2ids:
+            con = self._open(db_path)
+            try:
+                mapping = {row[0]: row[1] for row in con.execute("select rowid, user_name from Name2Id")}
+            except Exception:
+                mapping = self.name2id()
+            self._db_name2ids[key] = mapping
+        return self._db_name2ids[key]
+
     def contacts(self):
         if self._contacts is None:
             out = {}
             for row in self.contact_db.execute(
-                "select id, username, local_type, alias, remark, nick_name, chat_room_type from contact"
+                "select id, username, local_type, alias, remark, nick_name, verify_flag, chat_room_type from contact"
             ):
                 out[row["username"]] = dict(row)
             self._contacts = out
@@ -101,7 +225,9 @@ class Store:
         if self._owner is None:
             names = set(self.name2id().values())
             names.update(r[0] for r in self.session_db.execute("select username from SessionTable"))
-            self._owner = {msg_table_name(n): n for n in names}
+            for path in self.message_dbs():
+                names.update(self.db_name2id(path).values())
+            self._owner = {msg_table_name(n): n for n in names if n}
         return self._owner
 
     def display_name(self, username: str) -> str:
@@ -164,23 +290,44 @@ class Store:
             content = content.replace(NUL, "").strip()
         return content or ""
 
-    def _row(self, row, chat_username=None):
+    def _row(self, row, chat_username=None, db_path=None):
         sender_id = row["real_sender_id"]
-        sender_username = self.name2id().get(sender_id, "")
+        mapping = self.db_name2id(db_path) if db_path is not None else self.name2id()
+        sender_username = mapping.get(sender_id, "")
+        raw_content = self._decode(row["message_content"], row["WCDB_CT_message_content"])
+
+        # 群聊里对方消息常见 "wxid_xxx:\n正文" 前缀，剥离并补齐发送者
+        if chat_username and chat_username.endswith("@chatroom") and (":" + NL) in raw_content[:80]:
+            prefix, rest = raw_content.split(":" + NL, 1)
+            if prefix and (" " not in prefix) and (not sender_username or prefix == sender_username):
+                sender_username = sender_username or prefix
+                raw_content = rest.strip()
+
+        base_type, sub_type = unpack_local_type(row["local_type"])
+        if base_type == 49 and sub_type in APP_SUBTYPE_NAMES:
+            type_name = APP_SUBTYPE_NAMES[sub_type]
+        else:
+            type_name = MSG_TYPE_NAMES.get(base_type, "类型" + str(base_type))
+
+        is_self = bool(sender_username and sender_username == self.self_username)
+        content = format_message_content(base_type, sub_type, raw_content)
+
         item = {
             "local_id": row["local_id"],
             "sort_seq": row["sort_seq"],
             "server_id": row["server_id"],
-            "type": row["local_type"],
-            "type_name": MSG_TYPE_NAMES.get(row["local_type"], "类型" + str(row["local_type"])),
+            "type": base_type,
+            "sub_type": sub_type,
+            "type_name": type_name,
             "create_time": row["create_time"],
             "time_iso": _iso(row["create_time"]),
             "sender_id": sender_id,
             "sender": sender_username,
             "sender_name": self.display_name(sender_username) if sender_username else "",
-            "content": self._decode(row["message_content"], row["WCDB_CT_message_content"]),
+            "is_self": is_self,
+            "content": content,
         }
-        if row["local_type"] == 3:
+        if base_type == 3:
             data = row["packed_info_data"] or b""
             if isinstance(data, str):
                 data = data.encode("utf-8", "replace")
@@ -210,7 +357,7 @@ class Store:
         sql += " order by sort_seq " + ("asc" if ascending else "desc") + " limit ?"
         params.append(int(limit))
         rows = self._open(path).execute(sql, params).fetchall()
-        return [self._row(r, username) for r in rows]
+        return [self._row(r, username, db_path=path) for r in rows]
 
     def chat_category(self, username: str) -> str:
         """会话分类：private / group / official / openim / system。"""
@@ -237,7 +384,7 @@ class Store:
             + " where sort_seq < ? order by sort_seq desc limit ?"
         )
         rows = self._open(path).execute(sql, [int(before_sort_seq), int(limit)]).fetchall()
-        items = [self._row(r, username) for r in rows]
+        items = [self._row(r, username, db_path=path) for r in rows]
         items.reverse()
         return items
 
@@ -273,7 +420,7 @@ class Store:
                 continue
             owner = owners.get(table)
             for row in rows:
-                results.append(self._row(row, owner))
+                results.append(self._row(row, owner, db_path=path))
         results.sort(key=lambda x: x["create_time"], reverse=True)
         return results[:limit]
 

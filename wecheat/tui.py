@@ -1,11 +1,11 @@
 """终端界面（textual）。全程只读。
 
 布局与交互：
-- 左侧会话列表按类型分组（私聊 / 群聊 / 公众号 / 企业微信 / 系统），虚拟滚动
-- 右侧消息按 IM 习惯排列：最新在底部，向上滚动加载更早的一页
-- 数字键 + Enter 序号跳转；PageUp / PageDown 翻页
+- 左侧会话列表按类型分组（私聊 / 群聊 / 公众号 / 企业微信 / 系统），虚拟滚动，隐藏滚动条
+- 右侧消息按 IM 习惯左右排布：右侧为自己、左侧为对方、居中为系统消息，最新在底部
+- 数字键 + Enter 序号跳转；PageUp / PageDown 翻页；向上滚动自动加载更早一页
 - 搜索框默认隐藏，按 / 弹出，Esc 关闭
-- 图片消息固定尺寸展示：支持明文与 V1/V2 加密 .dat 真图渲染，缺密钥时显示占位框
+- 图片消息固定尺寸展示：支持明文与 V1/V2 .dat 终端真图渲染
 """
 from __future__ import annotations
 
@@ -44,11 +44,15 @@ CATEGORY_LABELS = {
 }
 
 
-def _char_width(ch):
+def _char_width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
-def _fit(text, width):
+def _display_width(text: str) -> int:
+    return sum(_char_width(ch) for ch in text)
+
+
+def _fit(text: str, width: int) -> str:
     out = ""
     used = 0
     for ch in text:
@@ -60,7 +64,44 @@ def _fit(text, width):
     return out + " " * (width - used)
 
 
-def image_box(title, detail, height=7):
+def _wrap_lines(text: str, max_width: int):
+    max_width = max(16, int(max_width))
+    out = []
+    for para in (text or "").split(NL):
+        if not para:
+            out.append("")
+            continue
+        cur = ""
+        used = 0
+        for ch in para:
+            w = _char_width(ch)
+            if used + w > max_width and cur:
+                out.append(cur)
+                cur = ch
+                used = w
+            else:
+                cur += ch
+                used += w
+        if cur:
+            out.append(cur)
+    return out or [""]
+
+
+def _indent_rich_text(rich_text: Text, left_pad: int) -> Text:
+    if left_pad <= 0:
+        return rich_text
+    pad = " " * left_pad
+    lines = rich_text.split(NL)
+    out = Text()
+    for idx, line in enumerate(lines):
+        out.append(pad)
+        out.append_text(line)
+        if idx + 1 < len(lines):
+            out.append(NL)
+    return out
+
+
+def image_box(title: str, detail: str, height: int = 7) -> str:
     inner = IMAGE_BOX_WIDTH - 2
     lines = [chr(0x250C) + chr(0x2500) * inner + chr(0x2510)]
     rows = [title, detail, "固定尺寸 " + str(IMAGE_BOX_WIDTH) + "x" + str(height)]
@@ -72,43 +113,91 @@ def image_box(title, detail, height=7):
     return NL.join(lines)
 
 
-def render_message_item(row, media_root, image_aes=None, image_xor=None, cache=None):
-    who = row["sender_name"] or row["sender"] or ""
-    head = row["time_iso"] + "  " + who + "  [" + row["type_name"] + "]"
-    if row["type"] != 3:
-        body = row["content"] or ""
-        return head + NL + body + NL
+def _bubble_lines(lines, align: str, pane_width: int, is_self: bool) -> Text:
+    """用轻边框画出聊天气泡，右侧为我、左侧为对方。"""
+    max_content = max((_display_width(l) for l in lines), default=1)
+    inner = max(2, max_content)
+    box_w = inner + 4  # "│ " + content + " │"
+    left_pad = max(0, pane_width - box_w - 1) if align == "right" else 1
+    pad = " " * left_pad
+    border_style = "cyan" if is_self else "bright_black"
+    top = chr(0x256D) + chr(0x2500) * (inner + 2) + chr(0x256E)
+    bot = chr(0x2570) + chr(0x2500) * (inner + 2) + chr(0x256F)
 
-    cache_key = (row.get("chat", ""), row.get("local_id"), row.get("image_md5", ""))
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
+    out = Text()
+    out.append(pad + top + NL, style=border_style)
+    for line in lines:
+        out.append(pad + chr(0x2502) + " ", style=border_style)
+        out.append(_fit(line, inner))
+        out.append(" " + chr(0x2502) + NL, style=border_style)
+    out.append(pad + bot, style=border_style)
+    return out
 
-    md5 = row.get("image_md5", "")
-    chat = row.get("chat", "")
-    paths = image_candidates(media_root, chat, md5, row["create_time"], prefer_thumb=True)
-    rendered = None
-    reason = "未找到本地图片文件"
-    for path in paths:
-        try:
-            plain = decode_dat(path, image_aes=image_aes, image_xor=image_xor)
-            rendered = render_halfblock_bytes(plain, width=IMAGE_BOX_WIDTH, height=IMAGE_BOX_HEIGHT)
-            break
-        except Exception as exc:
-            reason = str(exc)[:28]
 
-    if rendered is not None:
-        result = Text(head + NL)
-        result.append_text(rendered)
-        result.append(NL)
+def render_message_item(row, media_root, pane_width=76, image_aes=None, image_xor=None, cache=None) -> Text:
+    pane_width = max(48, int(pane_width))
+    max_bubble = max(24, min(60, int(pane_width * 0.64)))
+
+    # 系统消息居中显示
+    if row["type"] in (10000, 10002) or (not row.get("sender") and not row.get("sender_name")):
+        short_time = (row["time_iso"] or "")[5:16].replace("T", " ")
+        label = short_time + "  " + (row["content"] or "[系统消息]").replace(NL, " ")
+        pad = max(0, (pane_width - _display_width(label)) // 2)
+        out = Text(NL)
+        out.append(" " * pad + label + NL, style="dim")
+        return out
+
+    is_self = bool(row.get("is_self"))
+    short_time = (row["time_iso"] or "")[5:16].replace("T", " ")
+    who = "我" if is_self else (row["sender_name"] or row["sender"] or "对方")
+    type_tag = "" if row["type"] == 1 else ("  [" + row["type_name"] + "]")
+    header = (short_time + type_tag + "  " + who) if is_self else (who + "  " + short_time + type_tag)
+
+    out = Text(NL)
+    if is_self:
+        hpad = max(0, pane_width - _display_width(header) - 1)
+        out.append(" " * hpad + header + NL, style="bold cyan")
     else:
-        hint = "运行 sudo wecheat image-key" if ("密钥" in reason or "PKCS7" in reason) else reason
-        result = head + NL + image_box("IMAGE #" + str(row["local_id"]), hint) + NL
+        out.append(" " + header + NL, style="bold dim")
 
-    if cache is not None:
-        if len(cache) > 256:
-            cache.clear()
-        cache[cache_key] = result
-    return result
+    if row["type"] == 3:
+        cache_key = (row.get("chat", ""), row.get("local_id"), row.get("image_md5", ""), pane_width, is_self)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+
+        md5 = row.get("image_md5", "")
+        chat = row.get("chat", "")
+        paths = image_candidates(media_root, chat, md5, row["create_time"], prefer_thumb=True)
+        rendered = None
+        reason = "未找到本地图片文件"
+        for path in paths:
+            try:
+                plain = decode_dat(path, image_aes=image_aes, image_xor=image_xor)
+                rendered = render_halfblock_bytes(plain, width=IMAGE_BOX_WIDTH, height=IMAGE_BOX_HEIGHT)
+                break
+            except Exception as exc:
+                reason = str(exc)[:28]
+
+        img_pad = max(0, pane_width - IMAGE_BOX_WIDTH - 1) if is_self else 1
+        if rendered is not None:
+            out.append_text(_indent_rich_text(rendered, img_pad))
+            out.append(NL)
+        else:
+            hint = "运行 sudo wecheat image-key" if ("密钥" in reason or "PKCS7" in reason) else reason
+            box = image_box("IMAGE #" + str(row["local_id"]), hint)
+            for line in box.split(NL):
+                out.append(" " * img_pad + line + NL, style="dim")
+
+        if cache is not None:
+            if len(cache) > 256:
+                cache.clear()
+            cache[cache_key] = out
+        return out
+
+    lines = _wrap_lines(row["content"] or "", max_bubble)
+    out.append_text(_bubble_lines(lines, "right" if is_self else "left", pane_width, is_self))
+    out.append(NL)
+    return out
 
 
 def message_prompt(row):
@@ -159,14 +248,15 @@ class WecheatApp(App):
     SUB_TITLE = "只读微信聊天记录"
 
     CSS = """
-    Screen { background: $background; }
+    Screen { background: $background; scrollbar-size: 0 0; }
     #search { display: none; height: 3; margin: 0 1; }
     #search.show { display: block; }
     #body { height: 1fr; }
-    #left { width: 42; min-width: 32; border-right: solid $panel; padding: 1 1; }
-    #right { width: 1fr; }
+    #left { width: 42; min-width: 32; border-right: solid $panel; padding: 1 1; scrollbar-size: 0 0; }
+    #right { width: 1fr; scrollbar-size: 0 0; }
+    #chats { scrollbar-size: 0 0; }
     #title { height: 3; padding: 1 2; background: $surface; }
-    #messages { height: 1fr; padding: 1 2; }
+    #messages { height: 1fr; padding: 1 2; scrollbar-size: 0 0; }
     #status { height: 1; padding: 0 2; background: $surface; }
     """
 
@@ -186,6 +276,7 @@ class WecheatApp(App):
         if self.image_xor is None:
             self.image_xor = detect_xor_key(self.store.root)
         self._img_cache = {}
+        self._last_pane_width = 0
         self.preset = themes.resolve(theme_name)
         self.current = None
         self.filter_query = ""
@@ -213,6 +304,22 @@ class WecheatApp(App):
         self.update_title()
         self.update_status()
         self.query_one("#chats", ChatList).focus()
+
+    def _pane_width(self) -> int:
+        try:
+            w = self.query_one("#messages", MessageList).content_size.width
+            if w and w > 30:
+                return max(48, w - 2)
+        except Exception:
+            pass
+        return max(48, (self.size.width or 120) - 48)
+
+    def on_resize(self):
+        if self.current and self.msg_rows:
+            w = self._pane_width()
+            if abs(w - self._last_pane_width) >= 4:
+                view = self.query_one("#messages", MessageList)
+                self.rebuild_messages(highlight=view.highlighted)
 
     def rebuild_chats(self):
         view = self.query_one("#chats", ChatList)
@@ -261,11 +368,14 @@ class WecheatApp(App):
 
     def rebuild_messages(self, highlight=None):
         view = self.query_one("#messages", MessageList)
+        pane_w = self._pane_width()
+        self._last_pane_width = pane_w
         view.clear_options()
         for row in self.msg_rows:
             prompt = render_message_item(
                 row,
                 self.media_root,
+                pane_width=pane_w,
                 image_aes=self.image_aes,
                 image_xor=self.image_xor,
                 cache=self._img_cache,
