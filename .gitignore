@@ -19,3 +19,6 @@ wechat-passphrase.json
 all_keys.json
 keys.json
 config.json
+
+# 本地编译产物
+wecheat/native/memkeys

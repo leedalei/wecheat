@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import pathlib
+import re
 
 from .db import connect_readonly
 
@@ -14,7 +15,7 @@ MSG_TYPE_NAMES = {
 
 MSG_COLUMNS = (
     "local_id, server_id, local_type, sort_seq, real_sender_id, create_time,"
-    " status, message_content, compress_content, WCDB_CT_message_content"
+    " status, message_content, compress_content, WCDB_CT_message_content, packed_info_data"
 )
 
 NUL = chr(0)
@@ -179,6 +180,13 @@ class Store:
             "sender_name": self.display_name(sender_username) if sender_username else "",
             "content": self._decode(row["message_content"], row["WCDB_CT_message_content"]),
         }
+        if row["local_type"] == 3:
+            data = row["packed_info_data"] or b""
+            if isinstance(data, str):
+                data = data.encode("utf-8", "replace")
+            hit = re.search(rb"[0-9a-f]{32}", data)
+            item["image_md5"] = hit.group(0).decode() if hit else ""
+
         if chat_username:
             item["chat"] = chat_username
             item["chat_name"] = self.display_name(chat_username)

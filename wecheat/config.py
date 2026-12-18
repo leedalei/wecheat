@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import os
 import pathlib
+import pwd
 
-HOME = pathlib.Path.home()
+
+def real_home() -> pathlib.Path:
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and os.geteuid() == 0:
+        try:
+            return pathlib.Path(pwd.getpwnam(sudo_user).pw_dir)
+        except KeyError:
+            pass
+    return pathlib.Path.home()
+
+
+HOME = real_home()
 KEY_ENV = "WECHEAT_KEY"
 KEY_FILE_ENV = "WECHEAT_KEY_FILE"
+IMAGE_KEY_FILE_ENV = "WECHEAT_IMAGE_KEY_FILE"
 DB_ROOT_ENV = "WECHEAT_DB_ROOT"
 DEFAULT_KEY_FILE = HOME / ".config" / "wecheat" / "key"
+DEFAULT_IMAGE_KEY_FILE = HOME / ".config" / "wecheat" / "image-key.json"
 XWECHAT_FILES = HOME / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
 
 

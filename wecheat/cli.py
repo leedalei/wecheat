@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -168,14 +169,133 @@ def cmd_update(args):
     return 0
 
 
+def cmd_image_key(args):
+    print("即将只读扫描微信进程内存以获取图片解密密钥（V2 PKCS7 精确校验，零误报）：")
+    print("  · 只读取内存，不注入、不暂停、不修改微信")
+    print("  · 仅扫描约数秒；若未以 sudo 运行，会弹出 macOS 管理员授权框")
+    if not args.yes:
+        answer = input("确认继续请输入 yes：")
+        if answer.strip().lower() != "yes":
+            print("已取消")
+            return 1
+    from .keyscan import find_wechat_pid, pick_sample, save_key, scan, verify_key
+    from .media import detect_xor_key
+
+    db_root = find_db_root()
+    pid = find_wechat_pid()
+    if not pid:
+        print("未找到微信进程（请先启动并登录微信）", file=sys.stderr)
+        return 2
+    xor_key = detect_xor_key(db_root)
+    if xor_key is None:
+        print("未能从本地缩略图自动推算 image_xor 字节", file=sys.stderr)
+        return 2
+    sample = pathlib.Path(args.sample).expanduser() if args.sample else pick_sample(db_root)
+    if not sample:
+        print("没有找到 V2 加密图片样本", file=sys.stderr)
+        return 2
+    print("微信 PID：" + str(pid))
+    print("自动推算 image_xor：0x%02x" % xor_key)
+    print("V2 校验样本：" + str(sample))
+    try:
+        aes_key = scan(pid, sample)
+    except Exception as exc:
+        print("扫描失败：" + str(exc)[:300], file=sys.stderr)
+        return 2
+    try:
+        verify_key(aes_key, sample, xor_key)
+    except Exception as exc:
+        print("密钥解密样本验证失败：" + str(exc)[:200], file=sys.stderr)
+        return 3
+    path = save_key(aes_key, xor_key)
+    print("成功：图片密钥已通过 Pillow 解图复核，保存到 " + str(path) + "（0600，内容未打印）")
+    return 0
+
+
+def cmd_media(args):
+    from .media import (
+        attach_root,
+        decode_dat,
+        detect_xor_key,
+        guess_extension_bytes,
+        image_candidates,
+        load_image_keys,
+    )
+
+    store = Store(find_db_root(), load_passphrase())
+    username = store.resolve_chat(args.chat)
+    root = attach_root(store.root)
+    image_aes, image_xor = load_image_keys()
+    if image_xor is None:
+        image_xor = detect_xor_key(store.root)
+
+    rows = store.messages(username, limit=max(args.limit * 10, 200), ascending=False)
+    imgs = [r for r in rows if r["type"] == 3][:args.limit]
+    out_dir = pathlib.Path(args.out).expanduser() if args.out else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    for row in imgs:
+        md5 = row.get("image_md5", "")
+        paths = image_candidates(root, username, md5, row["create_time"], prefer_thumb=False)
+        entry = {
+            "local_id": row["local_id"],
+            "time_iso": row["time_iso"],
+            "sender_name": row["sender_name"],
+            "image_md5": md5,
+            "source": str(paths[0]) if paths else "",
+            "exported": "",
+            "error": "",
+        }
+        if out_dir is not None and paths:
+            for path in paths:
+                try:
+                    plain = decode_dat(path, image_aes=image_aes, image_xor=image_xor)
+                    ext = guess_extension_bytes(plain)
+                    dest = out_dir / (str(row["local_id"]) + "_" + md5[:12] + ext)
+                    dest.write_bytes(plain)
+                    entry["exported"] = str(dest)
+                    entry["error"] = ""
+                    break
+                except Exception as exc:
+                    entry["error"] = str(exc)[:120]
+        results.append(entry)
+
+    def render(items):
+        for item in items:
+            tail = item["exported"] or item["error"] or item["source"] or "无本地文件"
+            print(item["time_iso"] + "  #" + str(item["local_id"]) + "  " + _cut(item["sender_name"], 16) + "  " + tail)
+
+    _out(args, results, render)
+
+
 def cmd_doctor(args):
     store = Store(find_db_root(), load_passphrase())
     data = store.stats(with_messages=args.messages)
+    from .media import detect_xor_key, load_image_keys
+    from .keyscan import pick_sample, verify_key
+
+    image_aes, image_xor = load_image_keys()
+    if image_xor is None:
+        image_xor = detect_xor_key(store.root)
+    img_status = "未配置（运行 sudo wecheat image-key 获取）"
+    if image_aes and image_xor is not None:
+        sample = pick_sample(store.root)
+        if sample:
+            try:
+                verify_key(image_aes, sample, image_xor)
+                img_status = "已就绪（V2 样本解码通过）"
+            except Exception:
+                img_status = "已存在但校验不通过（请重新运行 sudo wecheat image-key）"
+        else:
+            img_status = "已配置"
+    data["image_key"] = img_status
     data["read_only"] = True
 
     def render(d):
         print("只读校验：")
-        for key in ("db_root", "sessions", "contacts", "groups", "labels", "message_dbs", "message_tables", "messages"):
+        for key in ("db_root", "sessions", "contacts", "groups", "labels", "message_dbs", "message_tables", "messages", "image_key"):
             if key in d:
                 print("  " + key + ": " + str(d[key]))
         print("  read_only: True（mode=ro + PRAGMA query_only）")
@@ -321,6 +441,17 @@ def build_parser():
 
     p = sub.add_parser("labels", help="列出微信标签")
     p.set_defaults(func=cmd_labels)
+
+    p = sub.add_parser("image-key", help="获取图片解密密钥（只读扫描微信内存，需管理员授权）")
+    p.add_argument("--yes", action="store_true", help="跳过交互确认")
+    p.add_argument("--sample", help="指定一个加密图片样本文件")
+    p.set_defaults(func=cmd_image_key)
+
+    p = sub.add_parser("media", help="列出或导出某个会话的图片（自动解密 V1/V2 .dat）")
+    p.add_argument("chat", help="会话名、备注或 username")
+    p.add_argument("-n", "--limit", type=int, default=10)
+    p.add_argument("-o", "--out", help="导出明文图片到指定目录")
+    p.set_defaults(func=cmd_media)
 
     p = sub.add_parser("tui", help="启动终端界面")
     p.add_argument("--theme", help="auto/light/dark 或预设名；默认读 " + THEME_ENV)

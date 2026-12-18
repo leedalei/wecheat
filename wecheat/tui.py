@@ -5,12 +5,13 @@
 - 右侧消息按 IM 习惯排列：最新在底部，向上滚动加载更早的一页
 - 数字键 + Enter 序号跳转；PageUp / PageDown 翻页
 - 搜索框默认隐藏，按 / 弹出，Esc 关闭
-- 图片消息用固定尺寸的占位框
+- 图片消息固定尺寸展示：支持明文与 V1/V2 加密 .dat 真图渲染，缺密钥时显示占位框
 """
 from __future__ import annotations
 
 import unicodedata
 
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, OptionList, Static
@@ -18,12 +19,20 @@ from textual.widgets.option_list import Option
 
 from . import theme as themes
 from .config import ConfigError, find_db_root, load_passphrase
-from .store import ChatNotFound, Store
+from .media import (
+    attach_root,
+    decode_dat,
+    detect_xor_key,
+    image_candidates,
+    load_image_keys,
+    render_halfblock_bytes,
+)
+from .store import Store
 
 NL = chr(10)
 PAGE = 100
 IMAGE_BOX_WIDTH = 34
-IMAGE_BOX_HEIGHT = 7
+IMAGE_BOX_HEIGHT = 12
 
 CATEGORY_ORDER = ["private", "group", "official", "openim", "system"]
 CATEGORY_LABELS = {
@@ -51,16 +60,55 @@ def _fit(text, width):
     return out + " " * (width - used)
 
 
-def image_box(title, detail):
+def image_box(title, detail, height=7):
     inner = IMAGE_BOX_WIDTH - 2
     lines = [chr(0x250C) + chr(0x2500) * inner + chr(0x2510)]
-    rows = [title, detail, "固定尺寸 " + str(IMAGE_BOX_WIDTH) + "x" + str(IMAGE_BOX_HEIGHT)]
+    rows = [title, detail, "固定尺寸 " + str(IMAGE_BOX_WIDTH) + "x" + str(height)]
     for row in rows:
         lines.append(chr(0x2502) + _fit(row, inner) + chr(0x2502))
-    while len(lines) < IMAGE_BOX_HEIGHT - 1:
+    while len(lines) < height - 1:
         lines.append(chr(0x2502) + " " * inner + chr(0x2502))
     lines.append(chr(0x2514) + chr(0x2500) * inner + chr(0x2518))
     return NL.join(lines)
+
+
+def render_message_item(row, media_root, image_aes=None, image_xor=None, cache=None):
+    who = row["sender_name"] or row["sender"] or ""
+    head = row["time_iso"] + "  " + who + "  [" + row["type_name"] + "]"
+    if row["type"] != 3:
+        body = row["content"] or ""
+        return head + NL + body + NL
+
+    cache_key = (row.get("chat", ""), row.get("local_id"), row.get("image_md5", ""))
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    md5 = row.get("image_md5", "")
+    chat = row.get("chat", "")
+    paths = image_candidates(media_root, chat, md5, row["create_time"], prefer_thumb=True)
+    rendered = None
+    reason = "未找到本地图片文件"
+    for path in paths:
+        try:
+            plain = decode_dat(path, image_aes=image_aes, image_xor=image_xor)
+            rendered = render_halfblock_bytes(plain, width=IMAGE_BOX_WIDTH, height=IMAGE_BOX_HEIGHT)
+            break
+        except Exception as exc:
+            reason = str(exc)[:28]
+
+    if rendered is not None:
+        result = Text(head + NL)
+        result.append_text(rendered)
+        result.append(NL)
+    else:
+        hint = "运行 sudo wecheat image-key" if ("密钥" in reason or "PKCS7" in reason) else reason
+        result = head + NL + image_box("IMAGE #" + str(row["local_id"]), hint) + NL
+
+    if cache is not None:
+        if len(cache) > 256:
+            cache.clear()
+        cache[cache_key] = result
+    return result
 
 
 def message_prompt(row):
@@ -133,6 +181,11 @@ class WecheatApp(App):
         super().__init__()
         themes.register_all(self)
         self.store = Store(find_db_root(), load_passphrase())
+        self.media_root = attach_root(self.store.root)
+        self.image_aes, self.image_xor = load_image_keys()
+        if self.image_xor is None:
+            self.image_xor = detect_xor_key(self.store.root)
+        self._img_cache = {}
         self.preset = themes.resolve(theme_name)
         self.current = None
         self.filter_query = ""
@@ -161,7 +214,6 @@ class WecheatApp(App):
         self.update_status()
         self.query_one("#chats", ChatList).focus()
 
-    # ---------- 左侧列表 ----------
     def rebuild_chats(self):
         view = self.query_one("#chats", ChatList)
         view.clear_options()
@@ -198,7 +250,6 @@ class WecheatApp(App):
             view.highlighted = self.chat_option_index[username]
         self.open_chat(username)
 
-    # ---------- 右侧消息 ----------
     def open_chat(self, username):
         self.current = username
         rows = self.store.messages(username, limit=PAGE, ascending=False)
@@ -212,7 +263,14 @@ class WecheatApp(App):
         view = self.query_one("#messages", MessageList)
         view.clear_options()
         for row in self.msg_rows:
-            view.add_option(Option(message_prompt(row), id="m:" + str(row["local_id"])))
+            prompt = render_message_item(
+                row,
+                self.media_root,
+                image_aes=self.image_aes,
+                image_xor=self.image_xor,
+                cache=self._img_cache,
+            )
+            view.add_option(Option(prompt, id="m:" + str(row["local_id"])))
         if not self.msg_rows:
             return
         target = len(self.msg_rows) - 1 if highlight is None else highlight
@@ -241,7 +299,6 @@ class WecheatApp(App):
         self.rebuild_messages(highlight=index)
         self.update_title()
 
-    # ---------- 状态栏 ----------
     def update_title(self):
         view = self.query_one("#title", Static)
         if not self.current:
@@ -263,7 +320,6 @@ class WecheatApp(App):
             parts.append("过滤：" + self.filter_query)
         self.query_one("#status", Static).update("   ".join(parts))
 
-    # ---------- 交互 ----------
     def search_visible(self):
         return self.query_one("#search", Input).has_class("show")
 
@@ -283,6 +339,10 @@ class WecheatApp(App):
         self.close_search()
 
     def action_refresh(self):
+        self.image_aes, self.image_xor = load_image_keys()
+        if self.image_xor is None:
+            self.image_xor = detect_xor_key(self.store.root)
+        self._img_cache.clear()
         self.rebuild_chats()
         if self.current:
             self.open_chat(self.current)

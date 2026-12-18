@@ -5,9 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wecheat"
 version = "0.1.0"
-description = "只读微信聊天记录 CLI / TUI / MCP（复用 WeFlow 密钥）"
+description = "只读微信聊天记录 CLI / TUI / Agent Skill"
 requires-python = ">=3.9"
-dependencies = ["sqlcipher3>=0.6", "zstandard>=0.22", "textual>=0.60"]
+dependencies = [
+  "sqlcipher3>=0.6",
+  "zstandard>=0.22",
+  "textual>=0.60",
+  "pycryptodome>=3.19",
+  "Pillow>=10.0",
+]
 
 [project.scripts]
 wecheat = "wecheat.cli:main"

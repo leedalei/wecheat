@@ -41,6 +41,8 @@ wecheat list labels                   # 微信标签
 wecheat messages "会话名" -n 50       # 某个会话的消息
 wecheat search "关键词" -n 50         # 全库搜索
 wecheat search "关键词" -c "会话名"   # 限定会话搜索
+wecheat media "会话名" -n 10 -o out   # 导出并解密图片（V1/V2/明文）
+sudo wecheat image-key                # 获取图片解密密钥（零误报 V2 校验）
 wecheat tui                           # 终端界面
 wecheat version --check               # 版本与更新检查
 wecheat update                        # 给出升级方式（--apply 直接升级）
@@ -69,7 +71,7 @@ wecheat tui
 - 右侧消息按 IM 习惯排列：最新在底部，向上滚动加载更早的一页
 - 数字键 + Enter 序号跳转；PageUp / PageDown 翻页
 - `/` 弹出搜索框，Esc 关闭
-- 图片消息显示固定尺寸占位框
+- 图片消息固定尺寸展示：支持明文与 V1/V2 .dat 终端真图渲染，缺密钥时显示占位框
 - `q` 退出，`r` 刷新，`ctrl+t` 切换主题
 
 ## 版本与更新

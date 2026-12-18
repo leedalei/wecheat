@@ -21,6 +21,8 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 - 联系人：`wecheat list contacts -q "关键字"`
 - 群聊：`wecheat list groups`
 - 标签：`wecheat list labels`
+- 导出/查看图片：`wecheat media "会话名" -n 10 [-o 目录]`
+- 获取图片密钥（需用户本机确认）：`sudo wecheat image-key`
 - 只读校验：`wecheat doctor`
 - 版本与更新：`wecheat version --check` / `wecheat update`
 
