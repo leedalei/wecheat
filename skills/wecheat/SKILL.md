@@ -9,7 +9,7 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 
 ## 入口
 
-`<仓库路径>/.venv/bin/wecheat`
+`wecheat`（已全局安装到 PATH）；若不在 PATH，用 `<仓库路径>/.venv/bin/wecheat`
 
 ## 常用命令
 
