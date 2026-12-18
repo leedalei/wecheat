@@ -1,14 +1,14 @@
 """终端界面（textual）。全程只读。
 
 布局与交互：
-- 左侧会话列表按类型分组（私聊 / 群聊 / 公众号 / 企业微信 / 系统），虚拟滚动，隐藏滚动条
-- 右侧消息按 IM 习惯左右排布：右侧为自己、左侧为对方、居中为系统消息，最新在底部
-- 数字键 + Enter 序号跳转；PageUp / PageDown 翻页；向上滚动自动加载更早一页
-- 搜索框默认隐藏，按 / 弹出，Esc 关闭
-- 图片消息固定尺寸展示：支持明文与 V1/V2 .dat 终端真图渲染
+- 左侧默认只展示「私聊」分组，顶部标签栏展示各分组数量；按 [ / ] 或 c 切换分组（私聊/群聊/公众号/企微/全部）
+- 左侧列表每页默认展示 20 条，按 PageUp/PageDown 或 p/n 翻页；数字键 + Enter 跳转当前页第 N 条
+- 右侧消息按 IM 习惯左右气泡排布（右=我、左=对方、中=系统），最新在底部，向上滚动加载更早一页
+- Tab 在左右面板间切换焦点；/ 弹出搜索框，Esc 关闭；ctrl+t 切换主题；滚动条隐藏但保持可滚动
 """
 from __future__ import annotations
 
+import math
 import unicodedata
 
 from rich.text import Text
@@ -30,18 +30,20 @@ from .media import (
 from .store import Store
 
 NL = chr(10)
-PAGE = 100
+MSG_PAGE = 100
+CHAT_PAGE_SIZE = 20
 IMAGE_BOX_WIDTH = 34
 IMAGE_BOX_HEIGHT = 12
 
-CATEGORY_ORDER = ["private", "group", "official", "openim", "system"]
-CATEGORY_LABELS = {
-    "private": "私聊",
-    "group": "群聊",
-    "official": "公众号",
-    "openim": "企业微信",
-    "system": "系统",
-}
+TABS = [
+    ("private", "私聊"),
+    ("group", "群聊"),
+    ("official", "公众号"),
+    ("openim", "企微"),
+    ("all", "全部"),
+]
+TAB_LABELS = dict(TABS)
+TAB_KEYS = [k for k, _ in TABS]
 
 
 def _char_width(ch: str) -> int:
@@ -114,10 +116,9 @@ def image_box(title: str, detail: str, height: int = 7) -> str:
 
 
 def _bubble_lines(lines, align: str, pane_width: int, is_self: bool) -> Text:
-    """用轻边框画出聊天气泡，右侧为我、左侧为对方。"""
     max_content = max((_display_width(l) for l in lines), default=1)
     inner = max(2, max_content)
-    box_w = inner + 4  # "│ " + content + " │"
+    box_w = inner + 4
     left_pad = max(0, pane_width - box_w - 1) if align == "right" else 1
     pad = " " * left_pad
     border_style = "cyan" if is_self else "bright_black"
@@ -138,7 +139,6 @@ def render_message_item(row, media_root, pane_width=76, image_aes=None, image_xo
     pane_width = max(48, int(pane_width))
     max_bubble = max(24, min(60, int(pane_width * 0.64)))
 
-    # 系统消息居中显示
     if row["type"] in (10000, 10002) or (not row.get("sender") and not row.get("sender_name")):
         short_time = (row["time_iso"] or "")[5:16].replace("T", " ")
         label = short_time + "  " + (row["content"] or "[系统消息]").replace(NL, " ")
@@ -211,9 +211,9 @@ def message_prompt(row):
 
 
 def chat_prompt(number, item):
-    unread = "  [" + str(item["unread_count"]) + "]" if item["unread_count"] else ""
+    unread = " [" + str(item["unread_count"]) + "]" if item["unread_count"] else ""
     when = (item["last_time_iso"] or "")[11:16]
-    return str(number) + "  " + item["display_name"] + unread + "  " + when
+    return "%2d  %s%s  %s" % (number, item["display_name"], unread, when)
 
 
 class ChatList(OptionList):
@@ -225,6 +225,12 @@ class ChatList(OptionList):
             app.update_status()
             return
         super().action_select()
+
+    def action_page_down(self):
+        self.app.action_next_chat_page()
+
+    def action_page_up(self):
+        self.app.action_prev_chat_page()
 
 
 class MessageList(OptionList):
@@ -252,9 +258,11 @@ class WecheatApp(App):
     #search { display: none; height: 3; margin: 0 1; }
     #search.show { display: block; }
     #body { height: 1fr; }
-    #left { width: 42; min-width: 32; border-right: solid $panel; padding: 1 1; scrollbar-size: 0 0; }
+    #left { width: 44; min-width: 34; border-right: solid $panel; scrollbar-size: 0 0; }
+    #tabs { height: 3; padding: 1 1; background: $surface; }
+    #chats { height: 1fr; padding: 0 1; scrollbar-size: 0 0; }
+    #pager { height: 2; padding: 0 2; background: $surface; }
     #right { width: 1fr; scrollbar-size: 0 0; }
-    #chats { scrollbar-size: 0 0; }
     #title { height: 3; padding: 1 2; background: $surface; }
     #messages { height: 1fr; padding: 1 2; scrollbar-size: 0 0; }
     #status { height: 1; padding: 0 2; background: $surface; }
@@ -262,6 +270,11 @@ class WecheatApp(App):
 
     BINDINGS = [
         ("q", "quit", "退出"),
+        ("left_square_bracket", "prev_tab", "上一分组"),
+        ("right_square_bracket", "next_tab", "下一分组"),
+        ("c", "next_tab", "切分组"),
+        ("p", "prev_chat_page", "上页"),
+        ("n", "next_chat_page", "下页"),
         ("slash", "open_search", "搜索"),
         ("r", "refresh", "刷新"),
         ("ctrl+t", "cycle_theme", "主题"),
@@ -279,19 +292,23 @@ class WecheatApp(App):
         self._last_pane_width = 0
         self.preset = themes.resolve(theme_name)
         self.current = None
+        self.active_tab = "private"
+        self.chat_page = 0
         self.filter_query = ""
         self.goto_buffer = ""
-        self.chat_index = []
-        self.chat_option_index = {}
+        self.all_grouped = {}
+        self.page_chats = []
         self.msg_rows = []
         self.oldest_seq = None
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(placeholder="搜索会话名 / 备注 / username，回车生效，Esc 关闭", id="search")
+        yield Input(placeholder="搜索当前分组会话名 / 备注 / username，回车生效，Esc 关闭", id="search")
         with Horizontal(id="body"):
             with Vertical(id="left"):
+                yield Static("", id="tabs")
                 yield ChatList(id="chats", markup=False)
+                yield Static("", id="pager")
             with Vertical(id="right"):
                 yield Static("在左侧选择会话", id="title")
                 yield MessageList(id="messages", markup=False)
@@ -300,9 +317,8 @@ class WecheatApp(App):
 
     def on_mount(self):
         self.theme = self.preset
-        self.rebuild_chats()
+        self.reload_sessions()
         self.update_title()
-        self.update_status()
         self.query_one("#chats", ChatList).focus()
 
     def _pane_width(self) -> int:
@@ -312,7 +328,7 @@ class WecheatApp(App):
                 return max(48, w - 2)
         except Exception:
             pass
-        return max(48, (self.size.width or 120) - 48)
+        return max(48, (self.size.width or 120) - 50)
 
     def on_resize(self):
         if self.current and self.msg_rows:
@@ -321,45 +337,98 @@ class WecheatApp(App):
                 view = self.query_one("#messages", MessageList)
                 self.rebuild_messages(highlight=view.highlighted)
 
-    def rebuild_chats(self):
+    # ---------- 左侧分组与分页 ----------
+    def reload_sessions(self):
+        items = self.store.sessions(limit=0, query=self.filter_query or None)
+        grouped = {key: [] for key in TAB_KEYS}
+        for item in items:
+            cat = self.store.chat_category(item["username"])
+            if cat in grouped:
+                grouped[cat].append(item)
+            grouped["all"].append(item)
+        self.all_grouped = grouped
+        self.chat_page = 0
+        self.render_chat_page()
+
+    def _current_list(self):
+        return self.all_grouped.get(self.active_tab, [])
+
+    def _total_pages(self) -> int:
+        total = len(self._current_list())
+        return max(1, math.ceil(total / CHAT_PAGE_SIZE))
+
+    def render_tabs(self):
+        bar = Text()
+        for idx, (key, label) in enumerate(TABS):
+            cnt = len(self.all_grouped.get(key, []))
+            if key == self.active_tab:
+                bar.append("[" + label + " " + str(cnt) + "]", style="bold reverse")
+            else:
+                bar.append(label + " " + str(cnt), style="dim")
+            if idx + 1 < len(TABS):
+                bar.append("  ")
+        self.query_one("#tabs", Static).update(bar)
+
+    def render_chat_page(self):
+        self.render_tabs()
+        rows = self._current_list()
+        total_pages = self._total_pages()
+        self.chat_page = max(0, min(self.chat_page, total_pages - 1))
+        start = self.chat_page * CHAT_PAGE_SIZE
+        slice_rows = rows[start:start + CHAT_PAGE_SIZE]
+        self.page_chats = [item["username"] for item in slice_rows]
+
         view = self.query_one("#chats", ChatList)
         view.clear_options()
-        self.chat_index = []
-        self.chat_option_index = {}
-        items = self.store.sessions(limit=0, query=self.filter_query or None)
-        grouped = {}
-        for item in items:
-            grouped.setdefault(self.store.chat_category(item["username"]), []).append(item)
-        number = 0
-        option_index = 0
-        for category in CATEGORY_ORDER:
-            rows = grouped.get(category)
-            if not rows:
-                continue
-            view.add_option(Option("-- " + CATEGORY_LABELS[category] + " · " + str(len(rows)) + " --",
-                                   id="hdr:" + category, disabled=True))
-            option_index += 1
-            for item in rows:
-                number += 1
-                self.chat_index.append(item["username"])
-                self.chat_option_index[item["username"]] = option_index
-                view.add_option(Option(chat_prompt(number, item), id="chat:" + item["username"]))
-                option_index += 1
+        for idx, item in enumerate(slice_rows, start=1):
+            view.add_option(Option(chat_prompt(idx, item), id="chat:" + item["username"]))
+        if slice_rows:
+            view.highlighted = 0
+
+        pager = "第 %d/%d 页 · 本页 %d 条 · 共 %d（p 上页 / n 下页）" % (
+            self.chat_page + 1, total_pages, len(slice_rows), len(rows)
+        )
+        self.query_one("#pager", Static).update(pager)
         self.update_status()
 
-    def jump_to_number(self, number):
-        if number < 1 or number > len(self.chat_index):
-            self.notify("没有第 " + str(number) + " 个会话", severity="warning")
+    def switch_tab(self, delta: int):
+        idx = TAB_KEYS.index(self.active_tab) if self.active_tab in TAB_KEYS else 0
+        self.active_tab = TAB_KEYS[(idx + delta) % len(TAB_KEYS)]
+        self.chat_page = 0
+        self.goto_buffer = ""
+        self.render_chat_page()
+
+    def action_prev_tab(self):
+        self.switch_tab(-1)
+
+    def action_next_tab(self):
+        self.switch_tab(1)
+
+    def action_prev_chat_page(self):
+        if self.chat_page > 0:
+            self.chat_page -= 1
+            self.goto_buffer = ""
+            self.render_chat_page()
+
+    def action_next_chat_page(self):
+        if self.chat_page + 1 < self._total_pages():
+            self.chat_page += 1
+            self.goto_buffer = ""
+            self.render_chat_page()
+
+    def jump_to_number(self, number: int):
+        if number < 1 or number > len(self.page_chats):
+            self.notify("本页只有 1~" + str(len(self.page_chats)) + " 号会话", severity="warning")
             return
-        username = self.chat_index[number - 1]
+        username = self.page_chats[number - 1]
         view = self.query_one("#chats", ChatList)
-        if username in self.chat_option_index:
-            view.highlighted = self.chat_option_index[username]
+        view.highlighted = number - 1
         self.open_chat(username)
 
-    def open_chat(self, username):
+    # ---------- 右侧消息 ----------
+    def open_chat(self, username: str):
         self.current = username
-        rows = self.store.messages(username, limit=PAGE, ascending=False)
+        rows = self.store.messages(username, limit=MSG_PAGE, ascending=False)
         rows.reverse()
         self.msg_rows = rows
         self.oldest_seq = rows[0]["sort_seq"] if rows else None
@@ -387,13 +456,13 @@ class WecheatApp(App):
         target = max(0, min(int(target), len(self.msg_rows) - 1))
         view.highlighted = target
 
-    def has_older(self):
+    def has_older(self) -> bool:
         return self.current is not None and self.oldest_seq is not None
 
     def load_older(self):
         if not self.has_older():
             return
-        older = self.store.messages_before(self.current, self.oldest_seq, limit=PAGE)
+        older = self.store.messages_before(self.current, self.oldest_seq, limit=MSG_PAGE)
         if not older:
             self.oldest_seq = None
             self.update_title()
@@ -412,25 +481,27 @@ class WecheatApp(App):
     def update_title(self):
         view = self.query_one("#title", Static)
         if not self.current:
-            view.update("在左侧选择会话（方向键移动，Enter 打开）")
+            view.update("在左侧选择会话（方向键或数字+Enter 打开，Tab 切换焦点）")
             return
         name = self.store.display_name(self.current)
-        category = CATEGORY_LABELS.get(self.store.chat_category(self.current), "")
-        more = "  ·  向上可加载更早" if self.has_older() else ""
-        view.update(name + "  ·  " + category + "  ·  已载入 " + str(len(self.msg_rows)) + " 条" + more)
+        cat = self.store.chat_category(self.current)
+        cat_label = TAB_LABELS.get(cat, "其他")
+        more = "  ·  向上滚动加载更早" if self.has_older() else ""
+        view.update(name + "  ·  " + cat_label + "  ·  已载入 " + str(len(self.msg_rows)) + " 条" + more)
 
     def update_status(self):
         parts = []
         if self.goto_buffer:
-            parts.append("跳转到第 " + self.goto_buffer + " 个会话（Enter 确认 / Esc 取消）")
+            parts.append("跳转本页第 " + self.goto_buffer + " 号会话（Enter 确认 / Esc 取消）")
         else:
-            parts.append("共 " + str(len(self.chat_index)) + " 个会话")
-            parts.append("数字+Enter 跳转 · / 搜索 · PageUp/PageDown 翻页 · ctrl+t 主题")
+            parts.append("分组：" + TAB_LABELS.get(self.active_tab, self.active_tab))
+            parts.append("[ / ] 或 c 切分组 · p/n 或 PgUp/PgDn 翻页 · 1~20+Enter 跳转 · / 搜索 · ctrl+t 主题")
         if self.filter_query:
             parts.append("过滤：" + self.filter_query)
         self.query_one("#status", Static).update("   ".join(parts))
 
-    def search_visible(self):
+    # ---------- 交互 ----------
+    def search_visible(self) -> bool:
         return self.query_one("#search", Input).has_class("show")
 
     def action_open_search(self):
@@ -445,7 +516,7 @@ class WecheatApp(App):
 
     def on_input_submitted(self, event):
         self.filter_query = event.value.strip()
-        self.rebuild_chats()
+        self.reload_sessions()
         self.close_search()
 
     def action_refresh(self):
@@ -453,7 +524,7 @@ class WecheatApp(App):
         if self.image_xor is None:
             self.image_xor = detect_xor_key(self.store.root)
         self._img_cache.clear()
-        self.rebuild_chats()
+        self.reload_sessions()
         if self.current:
             self.open_chat(self.current)
 
