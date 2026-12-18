@@ -139,7 +139,7 @@ def build_theme(preset: str) -> Theme:
     return Theme(
         name=preset,
         primary=_hex(palette["accent"]),
-        secondary=_hex(palette["border_f"]),
+        secondary=_hex(palette["border_u"]),
         accent=_hex(palette["accent"]),
         foreground=_hex(palette["fg"]),
         background=_hex(palette["canvas_bg"]),

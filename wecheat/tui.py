@@ -244,12 +244,12 @@ class ImageViewerScreen(Screen):
 
     CSS = """
     ImageViewerScreen { background: $background; }
-    #viewer-top { height: 2; background: $surface; border-bottom: solid $boost; }
-    #viewer-info { width: 1fr; height: 1; padding: 0 2; color: $foreground; }
-    #viewer-mode { width: auto; height: 1; padding: 0 2; color: $text-muted; }
+    #viewer-top { height: 3; background: $surface; align-vertical: middle; }
+    #viewer-info { width: 1fr; height: 100%; content-align: left middle; padding: 0 2; color: $foreground; }
+    #viewer-mode { width: auto; height: 100%; content-align: right middle; padding: 0 2; color: $text-muted; }
     #viewer-canvas { width: 1fr; height: 1fr; content-align: center middle; padding: 0 1; }
-    #viewer-bottom { height: 2; background: $surface; border-top: solid $boost; }
-    #viewer-hint { width: 1fr; height: 1; padding: 0 2; color: $text-muted; text-align: center; }
+    #viewer-bottom { height: 3; background: $surface; align-vertical: middle; }
+    #viewer-hint { width: 1fr; height: 100%; content-align: center middle; padding: 0 2; color: $text-muted; }
     """
 
     BINDINGS = [
@@ -438,7 +438,7 @@ class WecheatApp(App):
         display: none;
         height: 3;
         margin: 0 2;
-        border: solid $boost;
+        border: solid $secondary;
         background: $surface;
         color: $foreground;
     }
@@ -449,40 +449,40 @@ class WecheatApp(App):
         display: block;
     }
 
-    /* 顶栏：左 40 列分组 + 右 1fr 标题，1px 细线贯通 */
-    #topbar { height: 2; background: $surface; border-bottom: solid $boost; }
-    #tabs { width: 40; height: 1; border-right: solid $boost; padding: 0 1; }
-    #title { width: 1fr; height: 1; padding: 0 2; color: $foreground; }
-    #theme-tag { width: auto; height: 1; padding: 0 2; color: $text-muted; }
+    /* 顶栏：height=3 上下各留 1 行呼吸感，文字在 bar 内严格垂直居中 */
+    #topbar { height: 3; background: $surface; align-vertical: middle; }
+    #tabs { width: 41; height: 100%; content-align: left middle; padding: 0 2; }
+    #title { width: 1fr; height: 100%; content-align: left middle; padding: 0 2; color: $foreground; }
+    #theme-tag { width: auto; height: 100%; content-align: right middle; padding: 0 2; color: $text-muted; }
 
-    /* 主体：左右窗体各加 1px 圆角细边框，通过 :focus-within 清晰区分当前活跃窗体 */
+    /* 主体：左右窗体各加 1px 圆角细边框（非活跃=$secondary 浅灰，活跃=$accent 主题色） */
     #body { height: 1fr; padding: 0 1; }
     #left {
         width: 40;
-        border: round $boost;
+        border: round $secondary;
         background: $background;
         scrollbar-size: 0 0;
     }
     #left:focus-within {
-        border: round $secondary;
+        border: round $accent;
     }
     #chats { height: 1fr; padding: 0 1; }
     #pager { height: 1; padding: 0 1; background: $surface; color: $text-muted; }
     #right {
         width: 1fr;
-        border: round $boost;
+        border: round $secondary;
         background: $background;
         scrollbar-size: 0 0;
     }
     #right:focus-within {
-        border: round $secondary;
+        border: round $accent;
     }
     #messages { height: 1fr; padding: 0 1; }
 
-    /* 底栏：与顶栏和左列严格同宽对齐 */
-    #bottombar { height: 2; background: $surface; border-top: solid $boost; }
-    #status-left { width: 40; height: 1; border-right: solid $boost; padding: 0 2; color: $text-muted; }
-    #status-right { width: 1fr; height: 1; padding: 0 2; color: $text-muted; text-align: right; }
+    /* 底栏：height=3 严格垂直居中，与顶栏/主体左列对齐 */
+    #bottombar { height: 3; background: $surface; align-vertical: middle; }
+    #status-left { width: 41; height: 100%; content-align: left middle; padding: 0 2; color: $text-muted; }
+    #status-right { width: 1fr; height: 100%; content-align: right middle; padding: 0 2; color: $text-muted; }
     """
 
     BINDINGS = [
