@@ -70,7 +70,7 @@ def format_message_content(base_type: int, sub_type: int, text: str) -> str:
     if base_type == 3:
         return "[图片]"
     if base_type == 47:
-        return "[表情]"
+        return "【动画表情】"
     if base_type == 34:
         m = re.search(r'voicelength="(d+)"', raw)
         if m:
@@ -132,6 +132,22 @@ def format_message_content(base_type: int, sub_type: int, text: str) -> str:
             pass
         cleaned = _strip_tags(raw)
         return ("[应用消息] " + cleaned[:120]) if cleaned else "[应用消息]"
+    if base_type == 50 and "<" in raw:
+        m_msg = re.search(r"<msg>(.*?)</msg>", raw, re.S)
+        m_room = re.search(r"<room_type>(d+)</room_type>", raw)
+        kind = "语音通话" if (m_room and m_room.group(1) == "1") else "音视频通话"
+        detail = _strip_tags(m_msg.group(1)) if m_msg else ""
+        return ("[" + kind + "] " + detail) if detail else ("[" + kind + "]")
+    # 兜底：任何未知类型若为原始 XML（如 <msg>/<sysmsg>/<voipmsg> 等），不再向界面倾倒原始标签
+    if raw.startswith("<") and re.match(r"^<(\?xml|msg|sysmsg|voipmsg|appmsg|pushmail|qmsg|emoji)[\s>]", raw, re.I):
+        if "<emoji" in raw.lower():
+            return "【动画表情】"
+        m_title = re.search(r"<title>(.*?)</title>", raw, re.S)
+        if m_title and _strip_tags(m_title.group(1)):
+            return "[" + MSG_TYPE_NAMES.get(base_type, "消息") + "] " + _strip_tags(m_title.group(1))[:120]
+        cleaned = _strip_tags(raw)
+        label = MSG_TYPE_NAMES.get(base_type, "系统消息")
+        return ("[" + label + "] " + cleaned[:100]) if cleaned else ("[" + label + "]")
     return raw
 
 
@@ -363,7 +379,12 @@ class Store:
         """会话分类：private / group / official / openim / system。"""
         if username.endswith("@chatroom"):
             return "group"
-        if username.startswith("@placeholder_"):
+        if username.startswith("@placeholder_") or username in {
+            "brandsessionholder", "brandservicesessionholder", "notifymessage",
+            "newsapp", "fmessage", "tmessage", "qmessage", "floatbottle",
+            "medianote", "feedsapp", "chatroom_session_box", "officialaccounts",
+            "service_officialaccounts",
+        }:
             return "system"
         if username.endswith("@openim"):
             return "openim"
