@@ -70,7 +70,7 @@ wecheat update --apply     # 直接升级
 
 ## 发布
 
-推送 `v*` 标签后，GitHub Actions 自动跑自测、构建 sdist/wheel 并发布 Release。本地发版用：
+推送 `v*` 标签后，GitHub Actions 会在 macOS 与 Windows 上各跑一次自测，并由 macOS 构建 wheel 后直接发布 Release。不使用 artifact 存储，产物只有一个几十 KB 的纯 Python wheel。本地发版用：
 
 ```bash
 scripts/release.sh 0.2.0          # 改版本号 + 提交 + 打标签
