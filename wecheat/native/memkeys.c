@@ -1,20 +1,15 @@
 /*
  * memkeys：只读扫描微信进程内存，精确查找 WeChat 4.x V2 图片的 16 字节 AES-128-ECB 密钥。
  *
- * 校验原理（零误报）：
- *   V2 容器 15 字节头：6 字节魔数 07 08 56 32 08 07 + 4 字节 aes_len(<I) + 4 字节 xor_len(<I) + 1 字节标志。
- *   当 aes_len 为 16 倍数（通常 1024）时，偏移 15+aes_len 处是 PKCS7 全 0x10 块的密文；
- *   用真密钥 AES-128-ECB 解密必得 16 个 0x10（误报率 2^-128）。
- *
- * 扫描覆盖：
- *   - 正确递归 macOS vm_region_recurse_64 子映射（is_submap 时 depth++）
- *   - mode 0: 16 字节 [0-9a-zA-Z] ASCII
- *   - mode 1: 32 字节 [0-9a-fA-F] 十六进制字符串解码为 16 字节原始密钥
- *   - mode 2: Qt QString (UTF-16LE) 16 字符 ASCII 或 32 字符十六进制
- *   - mode 3: 16 字节可打印 ASCII (0x21..0x7E)
- *   - mode 4: Apple libc++ std::string SSO (偏移 +1 处的 16 字节二进制) + 4 字节对齐原始 16 字节
+ * 关键原理：
+ *   1) V2 容器偏移 15+aes_len 处是 PKCS7 全 0x10 块的密文，用真密钥 AES-128-ECB 解密必得 16 个 0x10（误报率 2^-128）。
+ *   2) WeChat 4.2+ 在内存中将图片密钥用 32 字节静态掩码做 XOR 混淆存放（读取时才临时异或还原）。
+ *      传入动态提取的 64 字符十六进制掩码后，先做反混淆扫描（<1秒命中），再回退明文扫描。
  *
  * 仅读取目标进程内存，不注入、不暂停、不修改微信。
+ * 用法:
+ *   memkeys <pid> <v2-sample.dat> <out-file> [mask-hex-64]
+ *   memkeys --file <v2-sample.dat> <mem-file> <out-file> [mask-hex-64]
  */
 #include <CommonCrypto/CommonCryptor.h>
 #include <mach/mach.h>
@@ -80,6 +75,17 @@ static inline int hex_val(unsigned char c) {
     return -1;
 }
 
+static int parse_hex(const char *s, unsigned char *out, size_t nbytes) {
+    if (strlen(s) < nbytes * 2) return -1;
+    for (size_t i = 0; i < nbytes; i++) {
+        int hi = hex_val((unsigned char)s[i * 2]);
+        int lo = hex_val((unsigned char)s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
 static int check_key(const unsigned char *key, const unsigned char *pad_cipher) {
     unsigned char out[WINDOW];
     size_t moved = 0;
@@ -141,9 +147,78 @@ typedef struct {
     size_t len;
 } Chunk;
 
-static int scan_chunks(const Chunk *chunks, size_t nchunks,
-                       const unsigned char *pad_cipher, int mode,
-                       unsigned char found_key[WINDOW]) {
+static int scan_masked(const Chunk *chunks, size_t nchunks,
+                       const unsigned char *pad_cipher, const unsigned char mask[32],
+                       int printable_only, unsigned char found_key[WINDOW]) {
+    ht_clear();
+    unsigned long long tested = 0;
+    unsigned char unm[32];
+
+    for (size_t c = 0; c < nchunks; c++) {
+        const unsigned char *buf = chunks[c].data;
+        size_t len = chunks[c].len;
+        if (len < WINDOW) continue;
+
+        if (printable_only) {
+            /* 逐字节找 buf[i+k]^mask[k] 全部为可打印 ASCII 的位置（极速剪枝） */
+            for (size_t i = 0; i + WINDOW <= len; i++) {
+                if (!is_printable_ascii((unsigned char)(buf[i] ^ mask[0]))) continue;
+                if (!is_printable_ascii((unsigned char)(buf[i + 1] ^ mask[1]))) continue;
+                if (!is_printable_ascii((unsigned char)(buf[i + 2] ^ mask[2]))) continue;
+                if (!is_printable_ascii((unsigned char)(buf[i + 3] ^ mask[3]))) continue;
+                int ok = 1;
+                for (int k = 0; k < WINDOW; k++) {
+                    unm[k] = (unsigned char)(buf[i + k] ^ mask[k]);
+                    if (!is_printable_ascii(unm[k])) { ok = 0; break; }
+                }
+                if (!ok) continue;
+                if (try_candidate(unm, pad_cipher, &tested, found_key)) {
+                    fprintf(stderr, "match masked(ascii) tested=%llu\n", tested);
+                    return 1;
+                }
+                /* 若后续 16 字节也是 hex，则也尝试 32 字符 hex 解码为 16 字节原始密钥 */
+                if (i + 32 <= len) {
+                    int all_hex = 1;
+                    for (int k = 0; k < 16; k++) {
+                        if (hex_val(unm[k]) < 0) { all_hex = 0; break; }
+                    }
+                    if (all_hex) {
+                        for (int k = 16; k < 32; k++) {
+                            unm[k] = (unsigned char)(buf[i + k] ^ mask[k]);
+                            if (hex_val(unm[k]) < 0) { all_hex = 0; break; }
+                        }
+                    }
+                    if (all_hex) {
+                        unsigned char raw[WINDOW];
+                        for (int k = 0; k < WINDOW; k++) {
+                            raw[k] = (unsigned char)((hex_val(unm[k * 2]) << 4) | hex_val(unm[k * 2 + 1]));
+                        }
+                        if (try_candidate(raw, pad_cipher, &tested, found_key)) {
+                            fprintf(stderr, "match masked(hex32) tested=%llu\n", tested);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            /* 4 字节对齐的原始异或反混淆（兜底非可打印 16 字节密钥） */
+            for (size_t i = 0; i + WINDOW <= len; i += 4) {
+                for (int k = 0; k < WINDOW; k++) unm[k] = (unsigned char)(buf[i + k] ^ mask[k]);
+                if (try_candidate(unm, pad_cipher, &tested, found_key)) {
+                    fprintf(stderr, "match masked(raw4) tested=%llu\n", tested);
+                    return 1;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "pass masked(printable=%d) tested=%llu found=0\n", printable_only, tested);
+    fflush(stderr);
+    return 0;
+}
+
+static int scan_plain(const Chunk *chunks, size_t nchunks,
+                      const unsigned char *pad_cipher, int mode,
+                      unsigned char found_key[WINDOW]) {
     ht_clear();
     unsigned long long tested = 0;
 
@@ -152,7 +227,7 @@ static int scan_chunks(const Chunk *chunks, size_t nchunks,
         size_t len = chunks[c].len;
         if (len < WINDOW) continue;
 
-        if (mode == 0 || mode == 3) {
+        if (mode == 0 || mode == 2) {
             size_t run = 0;
             for (size_t i = 0; i < len; i++) {
                 int ok = (mode == 0) ? is_alnum_ascii(buf[i]) : is_printable_ascii(buf[i]);
@@ -160,7 +235,7 @@ static int scan_chunks(const Chunk *chunks, size_t nchunks,
                     run++;
                     if (run >= WINDOW) {
                         if (try_candidate(buf + i + 1 - WINDOW, pad_cipher, &tested, found_key)) {
-                            fprintf(stderr, "match mode=%d tested=%llu\n", mode, tested);
+                            fprintf(stderr, "match plain mode=%d tested=%llu\n", mode, tested);
                             return 1;
                         }
                     }
@@ -169,7 +244,6 @@ static int scan_chunks(const Chunk *chunks, size_t nchunks,
                 }
             }
         } else if (mode == 1) {
-            /* 32-char hex string -> 16 raw bytes */
             size_t run = 0;
             for (size_t i = 0; i < len; i++) {
                 if (hex_val(buf[i]) >= 0) {
@@ -181,7 +255,7 @@ static int scan_chunks(const Chunk *chunks, size_t nchunks,
                             raw[k] = (unsigned char)((hex_val(h[k * 2]) << 4) | hex_val(h[k * 2 + 1]));
                         }
                         if (try_candidate(raw, pad_cipher, &tested, found_key)) {
-                            fprintf(stderr, "match mode=1 tested=%llu\n", tested);
+                            fprintf(stderr, "match plain mode=1(hex32) tested=%llu\n", tested);
                             return 1;
                         }
                     }
@@ -189,75 +263,32 @@ static int scan_chunks(const Chunk *chunks, size_t nchunks,
                     run = 0;
                 }
             }
-        } else if (mode == 2) {
-            /* UTF-16LE (Qt QString): both 16-char ASCII and 32-char hex */
-            for (int phase = 0; phase < 2; phase++) {
-                size_t arun = 0, hrun = 0;
-                unsigned char abuf[16], hbuf[32];
-                for (size_t i = (size_t)phase; i + 1 < len; i += 2) {
-                    unsigned char lo = buf[i], hi = buf[i + 1];
-                    if (hi == 0 && is_alnum_ascii(lo)) {
-                        if (arun < 16) {
-                            abuf[arun++] = lo;
-                        } else {
-                            memmove(abuf, abuf + 1, 15);
-                            abuf[15] = lo;
-                        }
-                        if (arun == 16 && try_candidate(abuf, pad_cipher, &tested, found_key)) {
-                            fprintf(stderr, "match mode=2(utf16-ascii) tested=%llu\n", tested);
-                            return 1;
-                        }
-                    } else {
-                        arun = 0;
-                    }
-                    if (hi == 0 && hex_val(lo) >= 0) {
-                        if (hrun < 32) {
-                            hbuf[hrun++] = lo;
-                        } else {
-                            memmove(hbuf, hbuf + 1, 31);
-                            hbuf[31] = lo;
-                        }
-                        if (hrun == 32) {
-                            unsigned char raw[WINDOW];
-                            for (int k = 0; k < WINDOW; k++) {
-                                raw[k] = (unsigned char)((hex_val(hbuf[k * 2]) << 4) | hex_val(hbuf[k * 2 + 1]));
-                            }
-                            if (try_candidate(raw, pad_cipher, &tested, found_key)) {
-                                fprintf(stderr, "match mode=2(utf16-hex) tested=%llu\n", tested);
-                                return 1;
-                            }
-                        }
-                    } else {
-                        hrun = 0;
-                    }
-                }
-            }
-        } else if (mode == 4) {
-            /* libc++ std::string SSO (len=16 -> tag byte 0x20 at 8-byte boundary, data at +1) + 4-byte aligned raw */
-            for (size_t i = 0; i + WINDOW + 1 <= len; i += 8) {
-                if (buf[i] == 0x20) {
-                    if (try_candidate(buf + i + 1, pad_cipher, &tested, found_key)) {
-                        fprintf(stderr, "match mode=4(sso) tested=%llu\n", tested);
-                        return 1;
-                    }
-                }
-            }
-            for (size_t i = 0; i + WINDOW <= len; i += 4) {
-                if (try_candidate(buf + i, pad_cipher, &tested, found_key)) {
-                    fprintf(stderr, "match mode=4(raw4) tested=%llu\n", tested);
-                    return 1;
-                }
-            }
         }
     }
-    fprintf(stderr, "pass mode=%d tested=%llu found=0\n", mode, tested);
+    fprintf(stderr, "pass plain mode=%d tested=%llu found=0\n", mode, tested);
     fflush(stderr);
     return 0;
 }
 
+static int run_all_passes(const Chunk *chunks, size_t nchunks,
+                          const unsigned char *pad_cipher,
+                          int has_mask, const unsigned char mask[32],
+                          unsigned char found_key[WINDOW]) {
+    if (has_mask) {
+        if (scan_masked(chunks, nchunks, pad_cipher, mask, 1, found_key)) return 1;
+    }
+    for (int mode = 0; mode <= 2; mode++) {
+        if (scan_plain(chunks, nchunks, pad_cipher, mode, found_key)) return 1;
+    }
+    if (has_mask) {
+        if (scan_masked(chunks, nchunks, pad_cipher, mask, 0, found_key)) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: memkeys <pid> <v2-sample.dat> [out-file]\n");
+    if (argc < 4) {
+        fprintf(stderr, "usage: memkeys <pid> <v2-sample.dat> <out-file> [mask-hex-64]\n");
         return 2;
     }
 
@@ -265,7 +296,9 @@ int main(int argc, char **argv) {
     if (load_pad_cipher(argv[2], pad_cipher) != 0) return 2;
 
     if (strcmp(argv[1], "--file") == 0) {
-        if (argc < 4) return 2;
+        if (argc < 5) return 2;
+        unsigned char mask[32];
+        int has_mask = (argc > 5 && parse_hex(argv[5], mask, 32) == 0);
         FILE *f = fopen(argv[3], "rb");
         if (!f) return 2;
         fseek(f, 0, SEEK_END);
@@ -277,21 +310,21 @@ int main(int argc, char **argv) {
         fclose(f);
         Chunk ch = { buf, got };
         unsigned char key[WINDOW];
-        int ok = 0;
-        for (int mode = 0; mode <= 4 && !ok; mode++) {
-            ok = scan_chunks(&ch, 1, pad_cipher, mode, key);
-        }
+        int ok = run_all_passes(&ch, 1, pad_cipher, has_mask, mask, key);
         free(buf);
         if (!ok) return 3;
-        FILE *out = (argc > 4) ? fopen(argv[4], "wb") : stdout;
+        FILE *out = fopen(argv[4], "wb");
         if (!out) return 2;
         fwrite(key, 1, WINDOW, out);
-        if (out != stdout) fclose(out);
+        fclose(out);
         return 0;
     }
 
+    unsigned char mask[32];
+    int has_mask = (argc > 4 && parse_hex(argv[4], mask, 32) == 0);
+
     pid_t pid = (pid_t)atoi(argv[1]);
-    FILE *out = (argc > 3) ? fopen(argv[3], "wb") : stdout;
+    FILE *out = fopen(argv[3], "wb");
     if (!out) {
         fprintf(stderr, "cannot open out\n");
         return 2;
@@ -301,7 +334,7 @@ int main(int argc, char **argv) {
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "task_for_pid failed: %s (%d)\n", mach_error_string(kr), (int)kr);
-        if (out != stdout) fclose(out);
+        fclose(out);
         return 1;
     }
 
@@ -331,7 +364,7 @@ int main(int argc, char **argv) {
         int readable = (info.protection & VM_PROT_READ) != 0;
         int writable = (info.protection & VM_PROT_WRITE) != 0;
         int private_ro = readable && !writable && (info.share_mode == SM_PRIVATE || info.share_mode == SM_COW);
-        if ((readable && writable || private_ro) && size >= WINDOW && size <= MAX_REGION) {
+        if (((readable && writable) || private_ro) && size >= WINDOW && size <= MAX_REGION) {
             unsigned char *buf = (unsigned char *)malloc(size);
             if (buf) {
                 vm_size_t got = size;
@@ -354,15 +387,12 @@ int main(int argc, char **argv) {
         addr = region + size;
         if (addr == 0) break;
     }
-    fprintf(stderr, "snapshot regions=%zu submaps=%llu bytes=%lluMB\n",
-            nchunks, submaps, total_bytes >> 20);
+    fprintf(stderr, "snapshot regions=%zu submaps=%llu bytes=%lluMB mask=%d\n",
+            nchunks, submaps, total_bytes >> 20, has_mask);
     fflush(stderr);
 
     unsigned char found_key[WINDOW];
-    int ok = 0;
-    for (int mode = 0; mode <= 4 && !ok; mode++) {
-        ok = scan_chunks(chunks, nchunks, pad_cipher, mode, found_key);
-    }
+    int ok = run_all_passes(chunks, nchunks, pad_cipher, has_mask, mask, found_key);
 
     for (size_t i = 0; i < nchunks; i++) free(chunks[i].data);
     free(chunks);
@@ -371,6 +401,6 @@ int main(int argc, char **argv) {
         fwrite(found_key, 1, WINDOW, out);
         fflush(out);
     }
-    if (out != stdout) fclose(out);
+    fclose(out);
     return ok ? 0 : 3;
 }
