@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 编辑器与系统
+.DS_Store
+.idea/
+.vscode/
+
+# 任何密钥/访问材料，绝不入库
+key
+*.key
+wechat-passphrase.json
+all_keys.json
+keys.json
+config.json
