@@ -455,13 +455,29 @@ class WecheatApp(App):
     #title { width: 1fr; height: 1; padding: 0 2; color: $foreground; }
     #theme-tag { width: auto; height: 1; padding: 0 2; color: $text-muted; }
 
-    /* 主体 */
-    #body { height: 1fr; }
-    #left { width: 40; border-right: solid $boost; background: $background; scrollbar-size: 0 0; }
-    #chats { height: 1fr; padding: 1 1; }
-    #pager { height: 1; padding: 0 2; background: $surface; color: $text-muted; }
-    #right { width: 1fr; background: $background; scrollbar-size: 0 0; }
-    #messages { height: 1fr; padding: 0 2; }
+    /* 主体：左右窗体各加 1px 圆角细边框，通过 :focus-within 清晰区分当前活跃窗体 */
+    #body { height: 1fr; padding: 0 1; }
+    #left {
+        width: 40;
+        border: round $boost;
+        background: $background;
+        scrollbar-size: 0 0;
+    }
+    #left:focus-within {
+        border: round $secondary;
+    }
+    #chats { height: 1fr; padding: 0 1; }
+    #pager { height: 1; padding: 0 1; background: $surface; color: $text-muted; }
+    #right {
+        width: 1fr;
+        border: round $boost;
+        background: $background;
+        scrollbar-size: 0 0;
+    }
+    #right:focus-within {
+        border: round $secondary;
+    }
+    #messages { height: 1fr; padding: 0 1; }
 
     /* 底栏：与顶栏和左列严格同宽对齐 */
     #bottombar { height: 2; background: $surface; border-top: solid $boost; }
@@ -610,7 +626,7 @@ class WecheatApp(App):
 
         view = self.query_one("#chats", ChatList)
         view.clear_options()
-        row_w = LEFT_COL_WIDTH - 5
+        row_w = LEFT_COL_WIDTH - 6
         for idx, item in enumerate(slice_rows, start=1):
             view.add_option(Option(chat_row_text(idx, item, pal, row_width=row_w), id="chat:" + item["username"]))
         if slice_rows:
