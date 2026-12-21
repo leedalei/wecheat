@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wecheat"
-version = "0.1.0"
+version = "0.2.0"
 description = "只读微信聊天记录 CLI / TUI / Agent Skill"
 requires-python = ">=3.9"
 dependencies = [
