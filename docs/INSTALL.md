@@ -1,7 +1,30 @@
 # 下载与安装指南
 
+## 前置要求：关闭 macOS SIP（`csrutil disable`）
+
+与 WeFlow 相同，在 macOS 上获取微信数据库密钥或运行 `sudo wecheat image-key` 读取微信进程内存获取图片密钥时，必须先关闭系统完整性保护（SIP）。
+
+先在终端检查当前状态：
+
+```bash
+csrutil status
+```
+
+- 若输出 `System Integrity Protection status: disabled.`，说明已关闭，可直接跳过本节。
+- 若仍为 `enabled`，按以下步骤关闭：
+  1. 彻底关机，进入 macOS 恢复模式（Apple 芯片长按电源键直到出现「正在载入启动选项」→ 点「选项」；Intel 芯片开机按住 `Command + R`）
+  2. 顶部菜单栏打开「实用工具 → 终端」
+  3. 执行命令并输入管理员密码确认：
+
+```bash
+csrutil disable
+```
+
+  4. 重启电脑后，在终端再次执行 `csrutil status` 确认已变为 `disabled`。
+
 ## 环境要求
 
+- **macOS 已关闭 SIP（`csrutil disable`）**，与 WeFlow 要求一致
 - macOS（Apple 芯片），电脑版微信 4.x 已登录并同步过数据
 - Python 3.9 及以上（用 `/usr/bin/python3`，不要用 Rosetta 下的 3.7）
 - 需要一份数据库密钥（见下一步）
@@ -54,6 +77,7 @@ wecheat doctor
 
 ## 常见问题
 
+- **无法获取数据库密钥或 `sudo wecheat image-key` 失败**：先运行 `csrutil status` 确认 SIP 已关闭（`disabled`）；未关闭时 macOS 会拦截进程内存读取
 - **doctor 提示未找到密钥**：检查 `~/.config/wecheat/key` 是否存在、内容是否为 64 位十六进制、权限是否 0600
 - **读不到消息**：确认微信已登录且数据已同步到本机；压缩消息不参与全文搜索
 - **报 'type' object is not subscriptable**：说明用的是 Python 3.7，改用 `/usr/bin/python3` 重建环境

@@ -1,5 +1,10 @@
 # wecheat
 
+> **⚠️ 使用前必看（与 WeFlow 要求一致）**：macOS 需先关闭 SIP（`csrutil disable`）才能获取微信数据库密钥或运行 `sudo wecheat image-key` 扫描图片解密密钥。
+>
+> 1. 终端先检查状态：`csrutil status`（显示 `System Integrity Protection status: disabled.` 即已就绪）
+> 2. 如未关闭：关机后进入 macOS 恢复模式（Apple 芯片长按电源键 / Intel 开机按住 `Command + R`）→ 顶部菜单「实用工具 → 终端」执行 `csrutil disable` → 重启电脑（详见 [docs/INSTALL.md](docs/INSTALL.md)）
+
 只读查询本机微信聊天记录的命令行工具，自带 TUI，并提供 Skill 让 AI Agent 直接调用。
 
 **严格只读**：不发送消息、不修改数据库、不获取密钥。所有数据库连接都是 `mode=ro` + `PRAGMA query_only`。

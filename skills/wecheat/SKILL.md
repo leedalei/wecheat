@@ -5,6 +5,8 @@ description: 只读查询本机微信聊天记录（CLI：wecheat）。用于列
 
 # wecheat
 
+> **前置条件（与 WeFlow 一致）**：macOS 需先在恢复模式关闭 SIP（`csrutil disable`，可用 `csrutil status` 确认 `disabled`），才能配合 WeFlow 提取数据库密钥或运行 `sudo wecheat image-key` 获取图片密钥。
+
 本机微信聊天记录的只读查询工具。所有命令都支持 `--json`，输出结构化 JSON。
 
 ## 入口
