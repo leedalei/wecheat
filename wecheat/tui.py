@@ -27,7 +27,7 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from . import theme as themes
-from .config import ConfigError, find_db_root, load_passphrase
+from .config import ConfigError, find_db_root, load_key_material
 from .media import (
     attach_root,
     build_kitty_placeholder,
@@ -502,7 +502,7 @@ class WecheatApp(App):
     def __init__(self, theme_name="auto"):
         super().__init__()
         themes.register_all(self)
-        self.store = Store(find_db_root(), load_passphrase())
+        self.store = Store(find_db_root(), load_key_material())
         self.media_root = attach_root(self.store.root)
         self.image_aes, self.image_xor = load_image_keys()
         if self.image_xor is None:

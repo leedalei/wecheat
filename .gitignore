@@ -20,5 +20,8 @@ all_keys.json
 keys.json
 config.json
 
+db-keys.json
+
 # 本地编译产物
 wecheat/native/memkeys
+wecheat/native/dbkeys

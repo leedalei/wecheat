@@ -10,7 +10,10 @@ import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from wecheat.keys import KEY_SIZE, derive_raw_key
+import hmac
+import struct as _struct
+
+from wecheat.keys import KEY_SIZE, PAGE_SIZE, derive_raw_key, verify_passphrase, verify_raw_key
 from wecheat.media import V2_MAGIC, decode_dat, render_halfblock_bytes
 from wecheat.store import msg_table_name
 
@@ -66,6 +69,53 @@ def test_v2_dat_roundtrip_and_render():
             mem.write_bytes(b"junk" * 4096 + aes_key + b"tail" * 4096)
             r = subprocess.run([str(helper), "--file", str(p), str(mem), str(out)], capture_output=True)
             assert r.returncode == 0 and out.read_bytes() == aes_key
+
+
+def test_sqlcipher4_hmac_and_dbkeys_scan():
+    salt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    passphrase = hashlib.sha256(b"wecheat-sqlcipher4-test-passphrase").digest()
+    raw_key = hashlib.pbkdf2_hmac("sha512", passphrase, salt, 256000, dklen=32)
+    mac_salt = bytes(b ^ 0x3A for b in salt)
+    mac_key = hashlib.pbkdf2_hmac("sha512", raw_key, mac_salt, 2, dklen=32)
+    body = b"\xAB" * (PAGE_SIZE - 16 - 64)
+    mac = hmac.new(mac_key, body + _struct.pack("<I", 1), hashlib.sha512).digest()
+    page1 = salt + body + mac
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_file = pathlib.Path(tmp) / "fake_sqlcipher4.db"
+        db_file.write_bytes(page1)
+        assert verify_raw_key(raw_key, db_file)
+        assert not verify_raw_key(b"\x00" * 32, db_file)
+        assert verify_passphrase(passphrase, db_file)
+        assert not verify_passphrase(b"\xFF" * 32, db_file)
+
+        helper = pathlib.Path(__file__).resolve().parents[1] / "wecheat" / "native" / "dbkeys"
+        if helper.is_file():
+            mem = pathlib.Path(tmp) / "mem.bin"
+            out = pathlib.Path(tmp) / "out.txt"
+            blob = (
+                b"noise" * 1024
+                + b"x'" + raw_key.hex().encode() + salt.hex().encode() + b"'"
+                + b"gap" * 512
+                + b"key=" + passphrase.hex().encode() + b"\x00"
+                + b"tail" * 512
+            )
+            mem.write_bytes(blob)
+            r = subprocess.run([str(helper), "--file", str(mem), str(out), str(db_file)], capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            lines = out.read_text(encoding="utf-8").splitlines()
+            assert "PASS:" + passphrase.hex() in lines, lines
+            assert "RAW:" + salt.hex() + ":" + raw_key.hex() in lines, lines
+
+
+def test_bundled_skill_and_diagnose():
+    from wecheat.setup import BUNDLED_SKILL, REPO_SKILL, diagnose_environment
+
+    assert BUNDLED_SKILL.is_file(), "缺少随包发布的 wecheat/assets/SKILL.md"
+    assert BUNDLED_SKILL.read_text(encoding="utf-8") == REPO_SKILL.read_text(encoding="utf-8"), "SKILL.md 未同步"
+    diag = diagnose_environment()
+    for key in ("os", "arch", "python", "sip", "db_key_ready", "image_key_ready", "skills_installed", "ready", "next_steps"):
+        assert key in diag, "缺少诊断字段: " + key
 
 
 def test_readonly_guard():

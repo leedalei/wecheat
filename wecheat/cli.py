@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from . import __version__
-from .config import ConfigError, find_db_root, load_passphrase
+from .config import ConfigError, find_db_root, load_key_material
 from .store import ChatNotFound, Store
 
 
@@ -169,6 +169,152 @@ def cmd_update(args):
     return 0
 
 
+def cmd_install_skill(args):
+    from .setup import install_skills
+
+    installed = install_skills(target=args.target)
+    data = {"installed": installed}
+
+    def render(d):
+        print("已安装 wecheat Agent Skill：")
+        for item in d["installed"]:
+            print("  · " + item["agent"] + " -> " + item["path"])
+
+    _out(args, data, render)
+    return 0
+
+
+def cmd_init(args):
+    from .setup import diagnose_environment, install_skills
+
+    diag = diagnose_environment()
+    if args.check or args.json:
+        def render_check(d):
+            mark = lambda ok: "[OK]" if ok else "[!!]"
+            print("wecheat 环境体检：")
+            sip = d["sip"]
+            sip_txt = "已关闭 (disabled)" if sip.get("disabled") is True else ("未关闭 (enabled)" if sip.get("disabled") is False else str(sip.get("raw")))
+            print("  " + mark(sip.get("disabled") is not False) + " macOS SIP: " + sip_txt)
+            print("  " + mark(bool(d["db_root"])) + " 微信数据目录: " + (d["db_root"] or "未找到"))
+            print("  " + mark(bool(d["wechat_pid"])) + " 微信运行状态: " + (("PID " + str(d["wechat_pid"])) if d["wechat_pid"] else "未运行"))
+            print("  " + mark(bool(d["clang"])) + " clang 编译器: " + (d["clang"] or "未安装（xcode-select --install）"))
+            print("  " + mark(d["db_key_ready"]) + " 数据库密钥: " + (d["db_key_source"] if d["db_key_ready"] else "未配置"))
+            print("  " + mark(d["image_key_ready"]) + " 图片密钥: " + ("已就绪" if d["image_key_ready"] else "未配置（可选）"))
+            sk = [k for k, v in d["skills_installed"].items() if v]
+            print("  " + mark(bool(sk)) + " Agent Skill: " + (", ".join(sk) if sk else "未安装（可运行 wecheat install-skill）"))
+            if d["next_steps"]:
+                print("下一步建议：")
+                for i, step in enumerate(d["next_steps"], 1):
+                    print("  " + str(i) + ". " + step)
+            else:
+                print("全部就绪！可运行 wecheat list 或 wecheat tui 开始使用。")
+
+        _out(args, diag, render_check)
+        return 0 if diag["ready"] else 2
+
+    # 交互式一键引导向导
+    print("=== wecheat 一键初始化向导 ===")
+    sip = diag["sip"]
+    if sip.get("supported") and sip.get("disabled") is False:
+        print("✗ 检测到 macOS SIP 尚未关闭（csrutil status 为 enabled）。")
+        print("  请先按以下步骤关闭 SIP 后再重新运行 wecheat init：")
+        print("  1. 彻底关机，进入 macOS 恢复模式（Apple 芯片长按电源键 / Intel 开机按住 Command+R）")
+        print("  2. 顶部菜单打开「实用工具 -> 终端」，执行：csrutil disable")
+        print("  3. 重启电脑后在终端确认 csrutil status 显示 disabled")
+        return 2
+    print("✓ macOS SIP 状态正常")
+
+    if not diag["db_root"]:
+        print("✗ 未找到本地微信 4.x 数据库目录，请先启动并登录电脑版微信同步数据。")
+        return 2
+    print("✓ 微信数据目录：" + diag["db_root"])
+
+    if not diag["db_key_ready"]:
+        if not diag["wechat_pid"]:
+            print("✗ 未检测到微信主进程，请先启动并登录电脑版微信 4.x 后再运行 wecheat init。")
+            return 2
+        if not diag["clang"]:
+            print("✗ 未检测到 clang，请先运行 xcode-select --install 后重试。")
+            return 2
+        go = True if args.yes else (input("尚未配置数据库密钥，现在只读扫描微信内存获取？[Y/n]：").strip().lower() in ("", "y", "yes"))
+        if not go:
+            print("已跳过数据库密钥获取。后续可随时运行 sudo wecheat db-key。")
+            return 2
+        rc = cmd_db_key(argparse.Namespace(yes=True, raw_only=args.raw_only))
+        if rc != 0:
+            return rc
+    else:
+        print("✓ 数据库密钥已就绪（" + diag["db_key_source"] + "）")
+
+    if not diag["image_key_ready"] and not args.skip_image_key:
+        go_img = True if args.yes else (input("是否顺便获取图片解密密钥（用于查看/导出图片）？[Y/n]：").strip().lower() in ("", "y", "yes"))
+        if go_img:
+            cmd_image_key(argparse.Namespace(yes=True, sample=None))
+    elif diag["image_key_ready"]:
+        print("✓ 图片密钥已就绪")
+
+    if args.install_skill or (not any(diag["skills_installed"].values()) and (args.yes or input("是否安装内置 AI Agent Skill（MiniMax Code / Claude Code / Codex）？[Y/n]：").strip().lower() in ("", "y", "yes"))):
+        installed = install_skills(target="auto")
+        for item in installed:
+            print("✓ 已安装 Skill：" + item["agent"] + " -> " + item["path"])
+
+    print("\n正在执行最终只读校验…")
+    return cmd_doctor(argparse.Namespace(json=False, messages=False))
+
+
+def cmd_db_key(args):
+    print("即将只读扫描微信进程内存以获取数据库解密密钥（SQLCipher 4 Page 1 HMAC-SHA512 精确校验，零误报）：")
+    print("  · 只读取内存，不注入、不暂停、不修改微信")
+    print("  · 前置条件：macOS 需已关闭 SIP（csrutil disable），微信已启动并登录")
+    print("  · 若未以 sudo 运行，会弹出 macOS 管理员授权框")
+    if not args.yes:
+        answer = input("确认继续？[y/N]：")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("已取消")
+            return 1
+    from .dbkeyscan import (
+        collect_target_dbs,
+        find_wechat_pid,
+        save_passphrase,
+        save_raw_keys,
+        scan_db_keys,
+        verify_with_sqlcipher,
+    )
+
+    db_root = find_db_root()
+    pid = find_wechat_pid()
+    if not pid:
+        print("未找到微信进程（请先启动并登录微信）", file=sys.stderr)
+        return 2
+    dbs = collect_target_dbs(db_root)
+    if not dbs:
+        print("未找到任何微信数据库文件：" + str(db_root), file=sys.stderr)
+        return 2
+    print("微信 PID：" + str(pid))
+    print("待校验数据库数：" + str(len(dbs)) + "（主样本：" + str(dbs[0]) + "）")
+    try:
+        passphrase, raw_keys = scan_db_keys(pid, dbs, raw_only=args.raw_only)
+    except Exception as exc:
+        print("扫描失败：" + str(exc)[:300], file=sys.stderr)
+        return 2
+    try:
+        tables = verify_with_sqlcipher(db_root, passphrase=passphrase, raw_keys=raw_keys)
+    except Exception as exc:
+        print("密钥经 sqlcipher3 实测验证失败：" + str(exc)[:200], file=sys.stderr)
+        return 3
+    saved = []
+    if passphrase:
+        p = save_passphrase(passphrase)
+        saved.append("主口令 -> " + str(p) + "（0600）")
+    if raw_keys:
+        p = save_raw_keys(raw_keys)
+        saved.append("按库密钥(" + str(len(raw_keys)) + "个) -> " + str(p) + "（0600）")
+    print("成功：已通过 sqlcipher3 实库复核（session.db 对象数 " + str(tables) + "），密钥未打印：")
+    for line in saved:
+        print("  · " + line)
+    return 0
+
+
 def cmd_image_key(args):
     print("即将只读扫描微信进程内存以获取图片解密密钥（V2 PKCS7 精确校验，零误报）：")
     print("  · 只读取内存，不注入、不暂停、不修改微信")
@@ -222,7 +368,7 @@ def cmd_media(args):
         load_image_keys,
     )
 
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     username = store.resolve_chat(args.chat)
     root = attach_root(store.root)
     image_aes, image_xor = load_image_keys()
@@ -271,7 +417,7 @@ def cmd_media(args):
 
 
 def cmd_doctor(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     data = store.stats(with_messages=args.messages)
     from .media import detect_xor_key, load_image_keys
     from .keyscan import pick_sample, verify_key
@@ -304,7 +450,7 @@ def cmd_doctor(args):
 
 
 def cmd_chats(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     data = store.sessions(limit=args.limit, query=args.query)
 
     def render(rows):
@@ -316,7 +462,7 @@ def cmd_chats(args):
 
 
 def cmd_messages(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     username = store.resolve_chat(args.chat)
     data = store.messages(username, limit=args.limit, since=_parse_time(args.since), until=_parse_time(args.until), ascending=args.asc)
 
@@ -328,7 +474,7 @@ def cmd_messages(args):
 
 
 def cmd_search(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     chat = store.resolve_chat(args.chat) if args.chat else None
     data = store.search(args.keyword, chat=chat, limit=args.limit, since=_parse_time(args.since), until=_parse_time(args.until))
 
@@ -340,7 +486,7 @@ def cmd_search(args):
 
 
 def cmd_contacts(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     rows = store.contacts()
     data = []
     for username, info in rows.items():
@@ -359,7 +505,7 @@ def cmd_contacts(args):
 
 
 def cmd_groups(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     data = store.groups(limit=args.limit)
 
     def render(items):
@@ -370,7 +516,7 @@ def cmd_groups(args):
 
 
 def cmd_labels(args):
-    store = Store(find_db_root(), load_passphrase())
+    store = Store(find_db_root(), load_key_material())
     data = store.labels()
 
     def render(items):
@@ -404,6 +550,18 @@ def build_parser():
     parser.add_argument("--json", action="store_true", help="输出 JSON，便于 Agent 调用")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init", help="一键环境体检、引导解密数据库/图片并安装 Skill")
+    p.add_argument("--check", action="store_true", help="仅做只读环境体检并输出下一步建议（不执行扫描）")
+    p.add_argument("--yes", action="store_true", help="跳过交互确认")
+    p.add_argument("--raw-only", action="store_true", help="数据库密钥仅走按库快速扫描")
+    p.add_argument("--skip-image-key", action="store_true", help="跳过图片密钥获取")
+    p.add_argument("--install-skill", action="store_true", help="顺便安装内置 Agent Skill")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("install-skill", help="从安装包直接安装内置 Agent Skill（无需克隆源码）")
+    p.add_argument("--target", default="auto", choices=["auto", "all", "minimax", "claude", "codex"], help="目标 Agent 目录（默认自动检测）")
+    p.set_defaults(func=cmd_install_skill)
 
     p = sub.add_parser("doctor", help="校验密钥与数据库只读可用性")
     p.add_argument("--messages", action="store_true", help="同时统计消息总数（较慢）")
@@ -441,6 +599,11 @@ def build_parser():
 
     p = sub.add_parser("labels", help="列出微信标签")
     p.set_defaults(func=cmd_labels)
+
+    p = sub.add_parser("db-key", help="获取数据库解密密钥（只读扫描微信内存，需关闭 SIP 与管理员授权）")
+    p.add_argument("--yes", action="store_true", help="跳过交互确认")
+    p.add_argument("--raw-only", action="store_true", help="仅快速扫描已打开库的按库密钥，跳过主口令并发检索")
+    p.set_defaults(func=cmd_db_key)
 
     p = sub.add_parser("image-key", help="获取图片解密密钥（只读扫描微信内存，需管理员授权）")
     p.add_argument("--yes", action="store_true", help="跳过交互确认")

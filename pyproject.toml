@@ -20,3 +20,6 @@ wecheat = "wecheat.cli:main"
 
 [tool.setuptools]
 packages = ["wecheat"]
+
+[tool.setuptools.package-data]
+wecheat = ["native/*.c", "assets/*.md"]

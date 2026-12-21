@@ -1,19 +1,26 @@
 """图片密钥获取：动态提取 WeChat 内存混淆掩码 + 只读扫描（V2 PKCS7 零误报）+ 离线推算 XOR 密钥。"""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import pathlib
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import struct
 import subprocess
 import tempfile
 
-from .config import DEFAULT_IMAGE_KEY_FILE
+from .config import DEFAULT_IMAGE_KEY_FILE, HOME
 from .media import V2_MAGIC, attach_root, decode_dat, detect_xor_key
 
-HELPER = pathlib.Path(__file__).with_name("native") / "memkeys"
+NATIVE_DIR = pathlib.Path(__file__).with_name("native")
+HELPER = NATIVE_DIR / "memkeys"
+HELPER_SRC = NATIVE_DIR / "memkeys.c"
+CACHE_BIN_DIR = HOME / ".cache" / "wecheat" / "bin"
 WECHAT_DYLIB = pathlib.Path("/Applications/WeChat.app/Contents/Resources/wechat.dylib")
 
 
@@ -184,12 +191,25 @@ def _applescript_quote(text):
 
 def scan(pid, sample):
     """运行 V2 零误报扫描工具（自动附带动态提取的 32 字节反混淆掩码）。"""
-    if not HELPER.is_file():
-        src = HELPER.with_suffix(".c")
-        if src.is_file():
-            subprocess.run(["clang", "-O3", "-o", str(HELPER), str(src)], check=True)
-        else:
-            raise RuntimeError("缺少扫描源码：" + str(src))
+    helper_path = HELPER
+    if HELPER_SRC.is_file():
+        src_hash = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()[:10]
+        CACHE_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        cached = CACHE_BIN_DIR / ("memkeys-" + src_hash)
+        if not cached.is_file():
+            subprocess.run(["clang", "-O3", "-o", str(cached), str(HELPER_SRC)], check=True)
+            os.chmod(str(cached), 0o755)
+            sudo_user = os.environ.get("SUDO_USER", "").strip()
+            if sudo_user and pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    pw = pwd.getpwnam(sudo_user)
+                    os.chown(str(CACHE_BIN_DIR), pw.pw_uid, pw.pw_gid)
+                    os.chown(str(cached), pw.pw_uid, pw.pw_gid)
+                except Exception:
+                    pass
+        helper_path = cached
+    elif not helper_path.is_file():
+        raise RuntimeError("缺少扫描源码：" + str(HELPER_SRC))
 
     mask = extract_xor_mask()
     mask_hex = mask.hex() if mask else ""
@@ -198,7 +218,7 @@ def scan(pid, sample):
 
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp) / "key.bin"
-        argv = [str(HELPER), str(pid), str(sample), str(out)]
+        argv = [str(helper_path), str(pid), str(sample), str(out)]
         if mask_hex:
             argv.append(mask_hex)
         if os.geteuid() == 0:
@@ -243,7 +263,7 @@ def save_key(aes_key: bytes, xor_key: int, target=None):
         json.dump(payload, handle)
     os.chmod(str(path), 0o600)
     sudo_user = os.environ.get("SUDO_USER", "").strip()
-    if sudo_user and os.geteuid() == 0:
+    if sudo_user and pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
         try:
             pw = pwd.getpwnam(sudo_user)
             os.chown(str(path.parent), pw.pw_uid, pw.pw_gid)
