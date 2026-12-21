@@ -13,13 +13,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install --upgrade pip build
-      - run: python -m pip install -e . && python tests/test_basic.py
-      - run: python -m build --wheel
+      - name: Install dependencies & test
+        run: |
+          python -m pip install --upgrade pip build pyinstaller
+          python -m pip install -e .
+          clang -O3 -lpthread -o wecheat/native/dbkeys wecheat/native/dbkeys.c
+          clang -O3 -o wecheat/native/memkeys wecheat/native/memkeys.c
+          python tests/test_basic.py
+      - name: Build Python wheel
+        run: python -m build --wheel
+      - name: Build standalone macOS binary
+        run: |
+          pyinstaller --noconfirm --clean --onedir --name wecheat \
+            --collect-all textual \
+            --collect-all sqlcipher3 \
+            --add-data "wecheat/assets/SKILL.md:wecheat/assets" \
+            --add-binary "wecheat/native/dbkeys:wecheat/native" \
+            --add-binary "wecheat/native/memkeys:wecheat/native" \
+            wecheat/__main__.py
+          ./dist/wecheat/wecheat --version
+          ./dist/wecheat/wecheat --json init --check || true
+          tar -C dist -czf dist/wecheat-macos-arm64.tar.gz wecheat
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.whl
+          files: |
+            dist/*.whl
+            dist/wecheat-macos-arm64.tar.gz
           generate_release_notes: true
+
   windows:
     runs-on: windows-latest
     steps:
@@ -27,5 +48,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e . && python tests/test_basic.py
+      - name: Install dependencies & test
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          python -m pip install -e .
+          python tests/test_basic.py
+      - name: Build standalone Windows binary
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --name wecheat `
+            --collect-all textual `
+            --collect-all sqlcipher3 `
+            --hidden-import wecheat.winscan `
+            --add-data "wecheat/assets/SKILL.md;wecheat/assets" `
+            wecheat/__main__.py
+          .\dist\wecheat\wecheat.exe --version
+          .\dist\wecheat\wecheat.exe --json init --check; exit 0
+      - name: Archive Windows bundle
+        shell: pwsh
+        run: Compress-Archive -Path dist\wecheat -DestinationPath dist\wecheat-windows-x64.zip -Force
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/wecheat-windows-x64.zip
+          generate_release_notes: true

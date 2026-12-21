@@ -1,11 +1,13 @@
-"""数据库密钥独立获取：只读扫描微信进程内存 + SQLCipher 4 Page 1 HMAC-SHA512 零误报校验。"""
+"""数据库密钥独立获取（兼容 macOS 与 Windows）：只读扫描微信进程内存 + SQLCipher 4 HMAC-SHA512 零误报校验。"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import pathlib
+import platform
 import subprocess
+import sys
 import tempfile
 
 try:
@@ -17,10 +19,20 @@ from .config import DEFAULT_DB_KEYS_FILE, DEFAULT_KEY_FILE, HOME
 from .db import connect_readonly
 from .keyscan import _applescript_quote, find_wechat_pid
 
-NATIVE_DIR = pathlib.Path(__file__).with_name("native")
-HELPER_SRC = NATIVE_DIR / "dbkeys.c"
-DEV_HELPER = NATIVE_DIR / "dbkeys"
 CACHE_BIN_DIR = HOME / ".cache" / "wecheat" / "bin"
+
+
+def _native_dir() -> pathlib.Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        p = pathlib.Path(meipass) / "wecheat" / "native"
+        if p.is_dir():
+            return p
+    return pathlib.Path(__file__).with_name("native")
+
+
+def has_prebuilt_dbkeys() -> bool:
+    return (_native_dir() / "dbkeys").is_file()
 
 
 def _chown_for_sudo_user(path: pathlib.Path):
@@ -59,18 +71,24 @@ def collect_target_dbs(db_root) -> list:
 
 
 def ensure_helper() -> pathlib.Path:
-    """优先使用最新编译产物；wheel 安装场景自动编译到 ~/.cache/wecheat/bin/，不写入 site-packages。"""
-    if not HELPER_SRC.is_file():
-        if DEV_HELPER.is_file():
-            return DEV_HELPER
-        raise RuntimeError("缺少数据库密钥扫描源码：" + str(HELPER_SRC))
-    src_hash = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()[:10]
+    """优先使用随独立包预编译好的二进制（零 clang 依赖）；开发或 wheel 场景按源码哈希缓存编译。"""
+    ndir = _native_dir()
+    prebuilt = ndir / "dbkeys"
+    src = ndir / "dbkeys.c"
+    if prebuilt.is_file():
+        if not src.is_file() or prebuilt.stat().st_mtime >= src.stat().st_mtime:
+            return prebuilt
+    if not src.is_file():
+        if prebuilt.is_file():
+            return prebuilt
+        raise RuntimeError("缺少数据库扫描组件：" + str(src))
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:10]
     CACHE_BIN_DIR.mkdir(parents=True, exist_ok=True)
     cached = CACHE_BIN_DIR / ("dbkeys-" + src_hash)
     if cached.is_file():
         return cached
     subprocess.run(
-        ["clang", "-O3", "-lpthread", "-o", str(cached), str(HELPER_SRC)],
+        ["clang", "-O3", "-lpthread", "-o", str(cached), str(src)],
         check=True,
     )
     os.chmod(str(cached), 0o755)
@@ -94,6 +112,11 @@ def _parse_scan_output(text: str):
 
 def scan_db_keys(pid: int, dbs: list, raw_only: bool = False):
     """只读扫描微信进程内存，返回 (passphrase_bytes_or_None, {salt_hex: raw_key_bytes})。"""
+    if platform.system() == "Windows":
+        from .winscan import scan_db_keys_windows
+
+        return scan_db_keys_windows(pid, dbs, raw_only=raw_only)
+
     helper = ensure_helper()
     if not dbs:
         raise RuntimeError("未找到可用的微信数据库文件")
@@ -129,7 +152,7 @@ def scan_db_keys(pid: int, dbs: list, raw_only: bool = False):
 
 
 def verify_with_sqlcipher(db_root, passphrase=None, raw_keys=None) -> int:
-    """用 sqlcipher3 真实只读打开 session.db 复核密钥可用性，返回对象数。"""
+    """用 sqlcipher3 真实只读打开 session.db 复核可用性，返回对象数。"""
     session_db = pathlib.Path(db_root) / "session" / "session.db"
     km = {"passphrase": passphrase, "raw_keys": raw_keys or {}}
     con = connect_readonly(session_db, km)
@@ -146,7 +169,10 @@ def save_passphrase(passphrase: bytes, target=None) -> pathlib.Path:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(passphrase.hex())
-    os.chmod(str(path), 0o600)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
     _chown_for_sudo_user(path)
     return path
 
@@ -169,6 +195,9 @@ def save_raw_keys(raw_keys: dict, target=None) -> pathlib.Path:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
-    os.chmod(str(path), 0o600)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
     _chown_for_sudo_user(path)
     return path

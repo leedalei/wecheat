@@ -1,4 +1,4 @@
-"""环境自检、一键初始化（wecheat init）与内置 Agent Skill 安装（不依赖源码仓库）。"""
+"""环境自检、一键初始化（wecheat init）与内置 Agent Skill 安装（兼容 macOS / Windows 独立二进制与源码）。"""
 from __future__ import annotations
 
 import os
@@ -22,9 +22,20 @@ from .config import (
     find_db_root,
     load_key_material,
 )
+from .dbkeyscan import has_prebuilt_dbkeys
 from .keyscan import find_wechat_pid
 
-BUNDLED_SKILL = pathlib.Path(__file__).with_name("assets") / "SKILL.md"
+
+def _bundled_skill_path() -> pathlib.Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        p = pathlib.Path(meipass) / "wecheat" / "assets" / "SKILL.md"
+        if p.is_file():
+            return p
+    return pathlib.Path(__file__).with_name("assets") / "SKILL.md"
+
+
+BUNDLED_SKILL = _bundled_skill_path()
 REPO_SKILL = pathlib.Path(__file__).resolve().parents[1] / "skills" / "wecheat" / "SKILL.md"
 
 AGENT_SKILL_TARGETS = {
@@ -48,7 +59,7 @@ def _chown_user(path: pathlib.Path):
 
 def check_sip_status() -> dict:
     if platform.system() != "Darwin":
-        return {"supported": False, "disabled": None, "raw": "non-macos"}
+        return {"supported": False, "disabled": None, "raw": "not-required"}
     exe = shutil.which("csrutil") or "/usr/bin/csrutil"
     if not pathlib.Path(exe).exists():
         return {"supported": True, "disabled": None, "raw": "csrutil not found"}
@@ -66,7 +77,7 @@ def check_sip_status() -> dict:
 
 
 def read_bundled_skill() -> str:
-    for p in (BUNDLED_SKILL, REPO_SKILL):
+    for p in (_bundled_skill_path(), REPO_SKILL):
         if p.is_file():
             return p.read_text(encoding="utf-8")
     raise RuntimeError("未找到内置 SKILL.md 资源文件")
@@ -77,7 +88,7 @@ def detect_installed_skills() -> dict:
 
 
 def install_skills(target: str = "auto") -> list:
-    """将内置 SKILL.md 安装到本机 Agent 技能目录（无需克隆源码仓库）。"""
+    """将内置 SKILL.md 安装到本机 Agent 技能目录（无需源码仓库）。"""
     content = read_bundled_skill()
     if target == "all":
         chosen = list(AGENT_SKILL_TARGETS.keys())
@@ -94,7 +105,6 @@ def install_skills(target: str = "auto") -> list:
     for name in chosen:
         dest = AGENT_SKILL_TARGETS[name]
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # 若原本是悬空或旧软链，先移除再写入独立文件
         if dest.is_symlink():
             dest.unlink()
         dest.write_text(content, encoding="utf-8")
@@ -105,8 +115,9 @@ def install_skills(target: str = "auto") -> list:
 
 def diagnose_environment() -> dict:
     """只读体检：供 wecheat --json init --check 与 Agent 自动判断下一步使用。"""
+    os_name = platform.system()
     sip = check_sip_status()
-    pid = find_wechat_pid() if platform.system() == "Darwin" else None
+    pid = find_wechat_pid() if os_name in ("Darwin", "Windows") else None
     try:
         db_root = str(find_db_root())
     except ConfigError:
@@ -126,8 +137,13 @@ def diagnose_environment() -> dict:
         pass
 
     image_key_ready = DEFAULT_IMAGE_KEY_FILE.is_file()
+    prebuilt = has_prebuilt_dbkeys() if os_name == "Darwin" else True
     clang_path = shutil.which("clang") or ""
+    need_clang = (os_name == "Darwin") and (not prebuilt) and (not db_key_ready)
     skills = detect_installed_skills()
+
+    init_cmd = "wecheat init" if os_name == "Windows" else "sudo wecheat init"
+    img_cmd = "wecheat image-key" if os_name == "Windows" else "sudo wecheat image-key"
 
     next_steps = []
     if sip.get("supported") and sip.get("disabled") is False:
@@ -135,21 +151,23 @@ def diagnose_environment() -> dict:
     if not db_root:
         next_steps.append("启动电脑版微信 4.x 并登录同步本地聊天记录")
     elif not pid and not db_key_ready:
-        next_steps.append("启动并登录电脑版微信 4.x（扫描内存需要微信处于运行状态）")
-    if not clang_path and not db_key_ready:
-        next_steps.append("安装 Xcode Command Line Tools：xcode-select --install（首次编译扫描器需要）")
+        next_steps.append("启动并登录电脑版微信 4.x（初始化需要微信处于运行状态）")
+    if need_clang and not clang_path:
+        next_steps.append("安装 Xcode Command Line Tools：xcode-select --install")
     if not db_key_ready:
-        next_steps.append("在本机终端运行 sudo wecheat db-key（或 sudo wecheat init）独立获取数据库密钥")
+        next_steps.append("在本机终端运行 " + init_cmd + " 完成初始化")
     if not image_key_ready:
-        next_steps.append("（可选）运行 sudo wecheat image-key 获取图片解密密钥")
+        next_steps.append("（可选）运行 " + img_cmd + " 启用图片浏览与导出")
     if not any(skills.values()):
         next_steps.append("（可选）运行 wecheat install-skill 安装 AI Agent Skill")
 
     ready = bool(db_root and db_key_ready)
     return {
-        "os": platform.system(),
+        "os": os_name,
         "arch": platform.machine(),
+        "frozen": bool(getattr(sys, "frozen", False)),
         "python": sys.version.split()[0],
+        "prebuilt_scanner": prebuilt,
         "clang": clang_path,
         "sip": sip,
         "wechat_pid": pid,

@@ -6,6 +6,8 @@ import io
 import json
 import os
 import pathlib
+import platform
+import sys
 try:
     import pwd
 except ImportError:
@@ -25,7 +27,11 @@ WECHAT_DYLIB = pathlib.Path("/Applications/WeChat.app/Contents/Resources/wechat.
 
 
 def find_wechat_pid():
-    """按可执行路径精确匹配微信主进程（避免误伤 crashpad 等辅助进程）。"""
+    """跨平台匹配微信主进程（macOS 按可执行路径，Windows 查 Weixin.exe / WeChat.exe）。"""
+    if platform.system() == "Windows":
+        from .winscan import find_wechat_pid_windows
+
+        return find_wechat_pid_windows()
     proc = subprocess.run(["ps", "-Ao", "pid,comm"], capture_output=True, text=True)
     for line in proc.stdout.splitlines():
         parts = line.split(None, 1)
@@ -190,14 +196,24 @@ def _applescript_quote(text):
 
 
 def scan(pid, sample):
-    """运行 V2 零误报扫描工具（自动附带动态提取的 32 字节反混淆掩码）。"""
-    helper_path = HELPER
-    if HELPER_SRC.is_file():
-        src_hash = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()[:10]
+    """运行 V2 零误报扫描工具（兼容 macOS 预编译二进制与 Windows 原生内存扫描）。"""
+    if platform.system() == "Windows":
+        from .winscan import scan_image_key_windows
+
+        return scan_image_key_windows(pid, sample)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    ndir = (pathlib.Path(meipass) / "wecheat" / "native") if meipass and (pathlib.Path(meipass) / "wecheat" / "native").is_dir() else NATIVE_DIR
+    prebuilt = ndir / "memkeys"
+    src = ndir / "memkeys.c"
+    if prebuilt.is_file() and (not src.is_file() or prebuilt.stat().st_mtime >= src.stat().st_mtime):
+        helper_path = prebuilt
+    elif src.is_file():
+        src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:10]
         CACHE_BIN_DIR.mkdir(parents=True, exist_ok=True)
         cached = CACHE_BIN_DIR / ("memkeys-" + src_hash)
         if not cached.is_file():
-            subprocess.run(["clang", "-O3", "-o", str(cached), str(HELPER_SRC)], check=True)
+            subprocess.run(["clang", "-O3", "-o", str(cached), str(src)], check=True)
             os.chmod(str(cached), 0o755)
             sudo_user = os.environ.get("SUDO_USER", "").strip()
             if sudo_user and pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -208,8 +224,10 @@ def scan(pid, sample):
                 except Exception:
                     pass
         helper_path = cached
-    elif not helper_path.is_file():
-        raise RuntimeError("缺少扫描源码：" + str(HELPER_SRC))
+    elif prebuilt.is_file():
+        helper_path = prebuilt
+    else:
+        raise RuntimeError("缺少图片扫描组件：" + str(src))
 
     mask = extract_xor_mask()
     mask_hex = mask.hex() if mask else ""

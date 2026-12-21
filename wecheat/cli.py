@@ -194,10 +194,12 @@ def cmd_init(args):
             print("wecheat 环境体检：")
             sip = d["sip"]
             sip_txt = "已关闭 (disabled)" if sip.get("disabled") is True else ("未关闭 (enabled)" if sip.get("disabled") is False else str(sip.get("raw")))
-            print("  " + mark(sip.get("disabled") is not False) + " macOS SIP: " + sip_txt)
+            if sip.get("supported"):
+                print("  " + mark(sip.get("disabled") is not False) + " macOS SIP: " + sip_txt)
             print("  " + mark(bool(d["db_root"])) + " 微信数据目录: " + (d["db_root"] or "未找到"))
             print("  " + mark(bool(d["wechat_pid"])) + " 微信运行状态: " + (("PID " + str(d["wechat_pid"])) if d["wechat_pid"] else "未运行"))
-            print("  " + mark(bool(d["clang"])) + " clang 编译器: " + (d["clang"] or "未安装（xcode-select --install）"))
+            if d["os"] == "Darwin" and not d.get("prebuilt_scanner"):
+                print("  " + mark(bool(d["clang"])) + " clang 编译器: " + (d["clang"] or "未安装（xcode-select --install）"))
             print("  " + mark(d["db_key_ready"]) + " 数据库密钥: " + (d["db_key_source"] if d["db_key_ready"] else "未配置"))
             print("  " + mark(d["image_key_ready"]) + " 图片密钥: " + ("已就绪" if d["image_key_ready"] else "未配置（可选）"))
             sk = [k for k, v in d["skills_installed"].items() if v]
@@ -233,7 +235,7 @@ def cmd_init(args):
         if not diag["wechat_pid"]:
             print("✗ 未检测到微信主进程，请先启动并登录电脑版微信 4.x 后再运行 wecheat init。")
             return 2
-        if not diag["clang"]:
+        if diag["os"] == "Darwin" and not diag.get("prebuilt_scanner") and not diag["clang"]:
             print("✗ 未检测到 clang，请先运行 xcode-select --install 后重试。")
             return 2
         go = True if args.yes else (input("尚未配置数据库密钥，现在只读扫描微信内存获取？[Y/n]：").strip().lower() in ("", "y", "yes"))

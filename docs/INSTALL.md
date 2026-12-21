@@ -32,11 +32,25 @@ csrutil disable
 
 ---
 
-## 第二步：下载并安装 Release 包（无需克隆源码）
+## 第二步：一行命令一键安装（零 Python 依赖，支持 macOS & Windows）
 
-环境要求：macOS（Apple 芯片，电脑版微信 4.x 已登录）、Python 3.9+（请使用 `/usr/bin/python3`，避免 Rosetta 下的 3.7）。
+无需安装 Python、Xcode、clang 或 Homebrew，直接下载 GitHub Release 独立预编译包：
 
-1. 前往 [GitHub Releases](https://github.com/leedalei/wecheat/releases/latest) 下载最新的 `wecheat-<版本>-py3-none-any.whl`（若本机已登录 `gh` CLI，也可一键下载：`gh release download -R leedalei/wecheat -p '*.whl' -D ~/Downloads --clobber`）。
+### macOS（Terminal）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leedalei/wecheat/main/scripts/install.sh | bash
+```
+
+### Windows（PowerShell，无需关闭 SIP）
+
+```powershell
+irm https://raw.githubusercontent.com/leedalei/wecheat/main/scripts/install.ps1 | iex
+```
+
+### 手动下载 `.whl` 安装（备选）
+
+1. 前往 [GitHub Releases](https://github.com/leedalei/wecheat/releases/latest) 下载最新的 `wecheat-<版本>-py3-none-any.whl`。
 2. 安装到独立环境并加入全局 PATH（任选其一）：
 
 ### 方式 A：标准 venv 安装（推荐，零额外工具）
